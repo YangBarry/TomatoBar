@@ -85,12 +85,13 @@ final class AcademicBrownNoiseSynth {
         return sum * 0.5
     }
 
-    func start(volume: Double) {
+    func start(volume: Double) -> Bool {
         setVolume(volume)
         if isRunning, let engine = engine, engine.isRunning {
-            return
+            return true
         }
         setupAndStartEngine()
+        return engine?.isRunning == true
     }
 
     private func setupAndStartEngine() {
@@ -225,6 +226,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     // Apple Music Official Lofi Girl Playlist URL
     public let appleMusicPlaylistURL = URL(string: "music://music.apple.com/us/playlist/lofi-girl-beats-to-relax-study-to/pl.bf7a3cbca49644d8a33f09c1285aef5c")!
     private let appleScriptQueue = DispatchQueue(label: "com.tomatobar.applescript", qos: .userInitiated)
+    private var appleMusicPlaybackID: UUID?
+    private var resumeAppleMusicQueue = false
 
     // Offline Lofi playlist player
     public let lofiDirectoryURL: URL
@@ -240,12 +243,15 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var lastOutputDeviceID: AudioDeviceID = 0
     private var lastOutputWasHeadphones: Bool = false
     private var pendingHeadphoneResumeWorkItems: [DispatchWorkItem] = []
+    private var resumeLofiOnHeadphoneConnect = false
 
-    @Published var isBackgroundAudioActive: Bool = false
+    @Published private(set) var isBackgroundAudioActive = false
     @Published var lofiStatusText: String = ""
 
     @AppStorage("backgroundAudioMode") var audioModeRaw: String = BackgroundAudioMode.brownNoise.rawValue {
         didSet {
+            guard oldValue != audioModeRaw else { return }
+            resumeLofiOnHeadphoneConnect = false
             if isBackgroundAudioActive {
                 restartBackgroundAudio()
             } else {
@@ -256,6 +262,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     @AppStorage("lofiSourceMode") var lofiSourceRaw: String = LofiSourceMode.appleMusic.rawValue {
         didSet {
+            guard oldValue != lofiSourceRaw else { return }
+            resumeLofiOnHeadphoneConnect = false
             if isBackgroundAudioActive && audioMode == .lofiRadio {
                 restartBackgroundAudio()
             } else {
@@ -267,6 +275,10 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var audioMode: BackgroundAudioMode {
         get { BackgroundAudioMode(rawValue: audioModeRaw) ?? .brownNoise }
         set { audioModeRaw = newValue.rawValue }
+    }
+
+    var playingAudioMode: BackgroundAudioMode {
+        isBackgroundAudioActive ? audioMode : .none
     }
 
     var lofiSource: LofiSourceMode {
@@ -313,9 +325,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         academicBrownSynth.setVolume(musicVolume)
         customFilePlayer?.setVolume(Float(musicVolume), fadeDuration: 0.1)
         offlineLofiPlayer?.setVolume(Float(musicVolume), fadeDuration: 0.1)
-        if isBackgroundAudioActive && audioMode == .lofiRadio && lofiSource == .appleMusic {
-            let volInt = max(0, min(100, Int((musicVolume / 1.0 * 100.0).rounded())))
-            runMusicAppleScript("tell application \"Music\" to set sound volume to \(volInt)")
+        if appleMusicPlaybackID != nil {
+            runMusicAppleScript("tell application \"Music\" to set sound volume to \(appleMusicVolume)")
         }
     }
 
@@ -405,16 +416,10 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let customPlayer = customFilePlayer {
             academicBrownSynth.stop()
             customPlayer.setVolume(Float(musicVolume), fadeDuration: 0.2)
-            customPlayer.play()
+            isBackgroundAudioActive = customPlayer.play()
         } else {
-            customFilePlayer?.stop()
-            academicBrownSynth.start(volume: musicVolume)
+            isBackgroundAudioActive = academicBrownSynth.start(volume: musicVolume)
         }
-    }
-
-    private func stopBrownNoise() {
-        academicBrownSynth.stop()
-        customFilePlayer?.stop()
     }
 
     func playWindup() {
@@ -433,59 +438,50 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if tickingVolume > 0 {
             tickingSound?.play()
         }
-        startBackgroundAudio()
     }
 
     func stopTicking() {
         tickingSound?.stop()
-        stopBackgroundAudio()
     }
 
-    func startBackgroundAudio() {
-        isBackgroundAudioActive = true
-        if musicVolume <= 0.001 {
-            stopBrownNoise()
-            stopAllLofi()
-            return
+    func toggleBackgroundAudio() {
+        if isBackgroundAudioActive {
+            pauseBackgroundAudio()
+        } else {
+            startBackgroundAudio()
         }
+    }
+
+    private func startBackgroundAudio() {
+        resumeLofiOnHeadphoneConnect = false
         switch audioMode {
         case .brownNoise:
-            stopAllLofi()
             startBrownNoise()
         case .lofiRadio:
-            stopBrownNoise()
+            isBackgroundAudioActive = true
             if lofiSource == .appleMusic {
-                pauseOfflineLofi()
                 startAppleMusicLofi()
             } else {
-                pauseAppleMusic()
                 startOfflineLofi()
             }
         case .none:
-            stopBrownNoise()
-            stopAllLofi()
+            return
         }
     }
 
-    func stopBackgroundAudio() {
+    private func pauseBackgroundAudio() {
         isBackgroundAudioActive = false
+        resumeLofiOnHeadphoneConnect = false
         cancelPendingHeadphoneResumes()
-        stopBrownNoise()
-        stopAllLofi()
-    }
-
-    private func stopAllLofi() {
-        pauseOfflineLofi()
+        academicBrownSynth.stop()
+        customFilePlayer?.pause()
+        offlineLofiPlayer?.pause()
         pauseAppleMusic()
     }
 
     private func restartBackgroundAudio() {
-        cancelPendingHeadphoneResumes()
-        stopBrownNoise()
-        stopAllLofi()
-        if isBackgroundAudioActive {
-            startBackgroundAudio()
-        }
+        pauseBackgroundAudio()
+        startBackgroundAudio()
     }
 
     // MARK: - CoreAudio Headphone Route Monitoring
@@ -610,33 +606,37 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
         // Transition 1: Headphones removed / disconnected -> fallback to speakers or monitor
         if previousWasHeadphones && !currentIsHeadphones {
-            cancelPendingHeadphoneResumes()
             if isBackgroundAudioActive && audioMode == .lofiRadio {
-                stopAllLofi()
+                pauseBackgroundAudio()
+                resumeLofiOnHeadphoneConnect = true
             }
             return
         }
 
         // Transition 2: Headphones put on / connected
         let switchedToHeadphones = currentIsHeadphones && (forceIfHeadphones || !previousWasHeadphones || currentID != previousDeviceID)
-        guard switchedToHeadphones, isBackgroundAudioActive, musicVolume > 0.001 else {
+        guard switchedToHeadphones, audioMode == .lofiRadio,
+              isBackgroundAudioActive || resumeLofiOnHeadphoneConnect else {
             return
         }
 
+        resumeLofiOnHeadphoneConnect = false
+        isBackgroundAudioActive = true
         cancelPendingHeadphoneResumes()
-        if audioMode == .lofiRadio {
-            if lofiSource == .appleMusic {
-                // Schedule at 0.8s and 1.8s so Bluetooth A2DP handshake has settled before Music.app resumes
-                for delay in [0.8, 1.8] {
-                    let work = DispatchWorkItem { [weak self] in
-                        self?.resumeAppleMusicOnHeadphoneConnect()
-                    }
-                    pendingHeadphoneResumeWorkItems.append(work)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        if lofiSource == .appleMusic {
+            // Bluetooth output can take a moment to settle after a route change.
+            for delay in [0.8, 1.8] {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.isBackgroundAudioActive,
+                          self.audioMode == .lofiRadio, self.lofiSource == .appleMusic,
+                          Self.isHeadphoneOutputDevice(Self.currentDefaultOutputDeviceID()) else { return }
+                    self.startAppleMusicLofi(resumeCurrentTrack: true)
                 }
-            } else {
-                startOfflineLofi()
+                pendingHeadphoneResumeWorkItems.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
+        } else {
+            startOfflineLofi()
         }
     }
 
@@ -715,100 +715,76 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // MARK: - Apple Music Integration
 
-    func openAppleMusicLofiPlaylist() {
+    func openAppleMusicLofiPlaylist(thenPlay requestID: UUID? = nil) {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
-        NSWorkspace.shared.open(appleMusicPlaylistURL, configuration: config) { _, _ in
-            self.runMusicAppleScript("""
-            delay 1.5
-            tell application "Music"
-                play
-            end tell
-            """)
+        NSWorkspace.shared.open(appleMusicPlaylistURL, configuration: config) { [weak self] _, error in
+            guard let requestID = requestID else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard let self = self, self.appleMusicPlaybackID == requestID else { return }
+                guard error == nil else {
+                    self.appleMusicPlaybackFailed()
+                    return
+                }
+                self.runMusicAppleScript("""
+                tell application "Music"
+                    set sound volume to \(self.appleMusicVolume)
+                    play
+                    return "playing"
+                end tell
+                """) { result in
+                    if self.appleMusicPlaybackID == requestID && result == nil {
+                        self.appleMusicPlaybackFailed()
+                    }
+                }
+            }
         }
     }
 
-    private func startAppleMusicLofi() {
-        let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
+    private var appleMusicVolume: Int {
+        Int((min(max(musicVolume, 0), 1) * 100).rounded())
+    }
+
+    private func startAppleMusicLofi(resumeCurrentTrack: Bool = false) {
+        let requestID = UUID()
+        appleMusicPlaybackID = requestID
+        updateLofiStatusLabel()
+        let resume = resumeCurrentTrack || resumeAppleMusicQueue
+        resumeAppleMusicQueue = false
         let script = """
         tell application "Music"
-            set sound volume to \(volInt)
+            set sound volume to \(appleMusicVolume)
+            if \(resume) and player state is not stopped then
+                if player state is paused then play
+                return "playing"
+            end if
             try
                 set targetPlaylist to (first playlist whose name contains "Lofi Girl")
                 play targetPlaylist
-                return "playing_library_playlist"
             on error
-                if player state is paused then
-                    play
-                    return "resumed"
-                else if player state is stopped then
-                    play
-                    return "played"
-                else
-                    return "already_playing"
-                end if
+                if player state is not playing then play
             end try
+            return "playing"
         end tell
         """
-        appleScriptQueue.async { [weak self] in
-            guard let self = self else { return }
-            var errorDict: NSDictionary?
-            if let appleScript = NSAppleScript(source: script) {
-                let result = appleScript.executeAndReturnError(&errorDict)
-                DispatchQueue.main.async {
-                    if errorDict != nil {
-                        self.openAppleMusicLofiPlaylist()
-                    } else if let str = result.stringValue, str == "played" {
-                        self.lofiStatusText = "Apple Music: 正在播放 Lofi Girl"
-                    }
-                }
+        runMusicAppleScript(script) { [weak self] result in
+            guard let self = self, self.appleMusicPlaybackID == requestID else { return }
+            if result == nil {
+                self.openAppleMusicLofiPlaylist(thenPlay: requestID)
             }
         }
     }
 
-    private func resumeAppleMusicOnHeadphoneConnect() {
-        guard isBackgroundAudioActive, musicVolume > 0.001,
-              audioMode == .lofiRadio, lofiSource == .appleMusic,
-              Self.isHeadphoneOutputDevice(Self.currentDefaultOutputDeviceID()) else {
-            return
-        }
-        let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
-        let script = """
-        if application "Music" is running then
-            tell application "Music"
-                set sound volume to \(volInt)
-                if player state is paused then
-                    play
-                    return "resumed"
-                else if player state is stopped then
-                    return "stopped"
-                else
-                    return "already_playing"
-                end if
-            end tell
-        end if
-        return "not_running"
-        """
-        appleScriptQueue.async { [weak self] in
-            guard let self = self else { return }
-            var errorDict: NSDictionary?
-            if let appleScript = NSAppleScript(source: script) {
-                let result = appleScript.executeAndReturnError(&errorDict)
-                if let str = result.stringValue, str == "stopped" || str == "not_running" {
-                    DispatchQueue.main.async {
-                        if self.isBackgroundAudioActive &&
-                           self.audioMode == .lofiRadio &&
-                           self.lofiSource == .appleMusic &&
-                           Self.isHeadphoneOutputDevice(Self.currentDefaultOutputDeviceID()) {
-                            self.startAppleMusicLofi()
-                        }
-                    }
-                }
-            }
-        }
+    private func appleMusicPlaybackFailed() {
+        appleMusicPlaybackID = nil
+        isBackgroundAudioActive = false
+        lofiStatusText = "无法播放 Apple Music，请检查音乐 App 和自动化权限。"
     }
 
     private func pauseAppleMusic() {
+        guard appleMusicPlaybackID != nil else { return }
+        appleMusicPlaybackID = nil
+        resumeAppleMusicQueue = true
         runMusicAppleScript("""
         if application "Music" is running then
             tell application "Music"
@@ -820,11 +796,15 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         """)
     }
 
-    private func runMusicAppleScript(_ source: String) {
+    private func runMusicAppleScript(_ source: String, completion: ((String?) -> Void)? = nil) {
         appleScriptQueue.async {
             var errorDict: NSDictionary?
             let script = NSAppleScript(source: source)
-            script?.executeAndReturnError(&errorDict)
+            let result = script?.executeAndReturnError(&errorDict)
+            if let completion = completion {
+                let value = errorDict == nil ? result?.stringValue : nil
+                DispatchQueue.main.async { completion(value) }
+            }
         }
     }
 
@@ -833,13 +813,20 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func startOfflineLofi() {
         reloadOfflineLofiPlaylist()
         guard !offlineLofiFiles.isEmpty else {
+            isBackgroundAudioActive = false
             lofiStatusText = "请将 MP3 放入 ~/.tomatobar/lofi"
             return
         }
 
-        if let existing = offlineLofiPlayer {
+        if let existing = offlineLofiPlayer,
+           let url = existing.url, let index = offlineLofiFiles.firstIndex(of: url) {
+            currentLofiTrackIndex = index
             existing.setVolume(Float(musicVolume), fadeDuration: 0.2)
-            existing.play()
+            guard existing.play() else {
+                isBackgroundAudioActive = false
+                lofiStatusText = "无法播放 \(url.lastPathComponent)"
+                return
+            }
             updateLofiStatusLabel()
             return
         }
@@ -860,21 +847,22 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             player.prepareToPlay()
             player.setVolume(Float(musicVolume), fadeDuration: 0.2)
             offlineLofiPlayer = player
-            if isBackgroundAudioActive && audioMode == .lofiRadio && lofiSource == .offline {
-                player.play()
+            if isBackgroundAudioActive && !player.play() {
+                isBackgroundAudioActive = false
+                lofiStatusText = "无法播放 \(fileURL.lastPathComponent)"
+                return
             }
             updateLofiStatusLabel()
         } catch {
+            isBackgroundAudioActive = false
             lofiStatusText = "加载失败: \(fileURL.lastPathComponent)"
         }
     }
 
-    private func pauseOfflineLofi() {
-        offlineLofiPlayer?.pause()
-    }
-
     func nextLofiTrack() {
+        guard audioMode == .lofiRadio else { return }
         if lofiSource == .appleMusic {
+            guard appleMusicPlaybackID != nil else { return }
             runMusicAppleScript("tell application \"Music\" to next track")
             return
         }
@@ -887,8 +875,9 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        guard player === offlineLofiPlayer else { return }
         DispatchQueue.main.async {
+            guard player === self.offlineLofiPlayer, self.playingAudioMode == .lofiRadio,
+                  self.lofiSource == .offline else { return }
             self.nextLofiTrack()
         }
     }

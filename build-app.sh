@@ -75,7 +75,7 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundleShortVersionString</key>
     <string>3.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
@@ -83,7 +83,7 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>TomatoBar uses AppleScript to play and pause your Lofi Girl playlist in Apple Music during focus and break sessions.</string>
+    <string>TomatoBar controls Apple Music when you use the music playback controls.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>
