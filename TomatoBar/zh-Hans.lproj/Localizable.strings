@@ -11,9 +11,7 @@
 "SettingsView.stopAfterBreak.label" = "在休息后停止";
 "SettingsView.showTimerInMenuBar.label" = "在菜单栏中显示计时器";
 "SettingsView.launchAtLogin.label" = "登录时启动";
-"SoundsView.backgroundMusic.label" = "音源";
-"Music.play" = "播放音乐";
-"Music.pause" = "暂停音乐";
+"SoundsView.backgroundMusic.label" = "专注背景音 (工作时自动播放)";
 "SoundsView.musicVolume.label" = "背景音量";
 "SoundsView.isWindupEnabled.label" = "发条声";
 "SoundsView.isDingEnabled.label" = "叮";
@@ -24,7 +22,7 @@
 "TBPopoverView.skipRest.label" = "开始专注";
 "TBPopoverView.intervals.label" = "时长";
 "TBPopoverView.settings.label" = "设置";
-"TBPopoverView.sounds.label" = "音乐";
+"TBPopoverView.sounds.label" = "声音";
 "TBPopoverView.stats.label" = "统计";
 "TBPopoverView.about.label" = "关于";
 "TBPopoverView.quit.label" = "退出";

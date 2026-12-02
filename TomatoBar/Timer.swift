@@ -296,7 +296,7 @@ class TBTimer: ObservableObject {
                 startTime: start,
                 endTime: endTime,
                 plannedSeconds: currentPlannedSeconds,
-                audioMode: player.playingAudioMode.rawValue,
+                audioMode: player.audioMode.rawValue,
                 endReason: reason
             )
             if reason == "aborted_screen_lock" && actualSeconds >= 5 {
@@ -367,7 +367,7 @@ class TBTimer: ObservableObject {
                 startTime: start,
                 endTime: Date(),
                 plannedSeconds: currentPlannedSeconds,
-                audioMode: player.playingAudioMode.rawValue,
+                audioMode: "none",
                 endReason: reason
             )
         }

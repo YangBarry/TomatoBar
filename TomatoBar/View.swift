@@ -21,6 +21,7 @@ private struct VolumeSlider: View {
 
 private struct IntervalsView: View {
     @EnvironmentObject var timer: TBTimer
+    @EnvironmentObject var player: TBPlayer
     private let minStr = NSLocalizedString("IntervalsView.min", comment: "min")
 
     var body: some View {
@@ -66,40 +67,10 @@ private struct IntervalsView: View {
             .help(NSLocalizedString("IntervalsView.workIntervalsInSet.help",
                                     comment: "Work intervals in set hint"))
 
-            Spacer().frame(minHeight: 0)
-        }
-        .padding(4)
-    }
-}
+            Divider().padding(.vertical, 2)
 
-private struct MusicPlaybackView: View {
-    @ObservedObject var player: TBPlayer
-
-    var body: some View {
-        HStack {
-            Button(action: player.toggleBackgroundAudio) {
-                Label(player.isBackgroundAudioActive
-                      ? NSLocalizedString("Music.pause", comment: "Pause background music")
-                      : NSLocalizedString("Music.play", comment: "Play background music"),
-                      systemImage: player.isBackgroundAudioActive ? "pause.fill" : "play.fill")
-            }
-            .disabled(player.audioMode == .none)
-
-            Spacer()
-            Text(player.audioMode.displayName)
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-    }
-}
-
-private struct MusicView: View {
-    @ObservedObject var player: TBPlayer
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(NSLocalizedString("SoundsView.backgroundMusic.label", comment: "Background audio source"))
+                Text("背景音:")
                 Picker("", selection: $player.audioModeRaw) {
                     Text("Brown Noise").tag(BackgroundAudioMode.brownNoise.rawValue)
                     Text("Lofi Radio").tag(BackgroundAudioMode.lofiRadio.rawValue)
@@ -129,7 +100,6 @@ private struct MusicView: View {
                         Button("下一首") {
                             player.nextLofiTrack()
                         }
-                        .disabled(player.lofiSource == .appleMusic && !player.isBackgroundAudioActive)
                         .controlSize(.mini)
                         .help("切换下一首")
                         if player.lofiSource == .appleMusic {
@@ -154,16 +124,12 @@ private struct MusicView: View {
                             .foregroundColor(.secondary)
                         Picker("", selection: $player.lofiSourceRaw) {
                             Text("Apple Music").tag(LofiSourceMode.appleMusic.rawValue)
-                            Text("本地离线").tag(LofiSourceMode.offline.rawValue)
+                            Text("本地离线 (54m)").tag(LofiSourceMode.offline.rawValue)
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .controlSize(.mini)
                     }
-                    Text(player.lofiStatusText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(2)
                 }
             }
 
@@ -320,11 +286,11 @@ private struct StatsView: View {
 }
 
 private enum ChildView {
-    case intervals, music, stats, settings
+    case intervals, stats, settings
 }
 
 struct TBPopoverView: View {
-    @StateObject private var timer = TBTimer()
+    @ObservedObject var timer = TBTimer()
     @ObservedObject var log = logger
     @State private var buttonHovered = false
     @State private var activeChildView = ChildView.intervals
@@ -371,6 +337,7 @@ struct TBPopoverView: View {
                     }
                 } label: {
                     Text(primaryButtonTitle)
+                        .foregroundColor(Color.white)
                         .font(.system(.body).monospacedDigit())
                         .frame(maxWidth: .infinity)
                 }
@@ -392,18 +359,23 @@ struct TBPopoverView: View {
                 }
             }
 
-            MusicPlaybackView(player: timer.player)
-
-            Text("今日专注: \(log.formattedDuration(seconds: liveTodayWorkSeconds)) (\(log.todayWorkCount)次\(log.todayAbortedCount > 0 ? " · 断\(log.todayAbortedCount)" : ""))")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .monospacedDigit()
+            HStack {
+                Text("今日专注: \(log.formattedDuration(seconds: liveTodayWorkSeconds)) (\(log.todayWorkCount)次\(log.todayAbortedCount > 0 ? " · 断\(log.todayAbortedCount)" : ""))")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Text(timer.player.audioMode.displayName)
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.15))
+                    .cornerRadius(4)
+            }
 
             Picker("", selection: $activeChildView) {
                 Text(NSLocalizedString("TBPopoverView.intervals.label",
                                        comment: "Intervals label")).tag(ChildView.intervals)
-                Text(NSLocalizedString("TBPopoverView.sounds.label",
-                                       comment: "Music tab")).tag(ChildView.music)
                 Text(NSLocalizedString("TBPopoverView.stats.label",
                                        value: "统计",
                                        comment: "Stats label")).tag(ChildView.stats)
@@ -417,9 +389,9 @@ struct TBPopoverView: View {
             GroupBox {
                 switch activeChildView {
                 case .intervals:
-                    IntervalsView().environmentObject(timer)
-                case .music:
-                    MusicView(player: timer.player)
+                    IntervalsView()
+                        .environmentObject(timer)
+                        .environmentObject(timer.player)
                 case .stats:
                     StatsView().environmentObject(timer)
                 case .settings:
