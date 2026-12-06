@@ -68,6 +68,9 @@ class TBTimer: ObservableObject {
         KeyboardShortcuts.onKeyUp(for: .openPlanner, action: {
             TBStatusItem.shared?.togglePlannerWindow()
         })
+        KeyboardShortcuts.onKeyUp(for: .openLexi, action: {
+            TBStatusItem.shared?.toggleLexiPopover()
+        })
         notificationCenter.setActionHandler(handler: onNotificationAction)
 
         let aem: NSAppleEventManager = NSAppleEventManager.shared()
@@ -117,6 +120,8 @@ class TBTimer: ObservableObject {
             stopToIdle()
         case "planner":
             TBStatusItem.shared?.showPlannerWindow()
+        case "lexi":
+            TBStatusItem.shared?.showLexiPopover()
         default:
             return
         }

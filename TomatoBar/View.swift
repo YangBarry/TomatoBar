@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 extension KeyboardShortcuts.Name {
     static let startStopTimer = Self("startStopTimer")
     static let openPlanner = Self("openPlanner")
+    static let openLexi = Self("openLexi")
 }
 
 private struct VolumeSlider: View {
@@ -416,184 +417,374 @@ private struct CalendarPopoverView: View {
     }
 }
 
-private struct IntervalsView: View {
-    @EnvironmentObject var timer: TBTimer
-    @EnvironmentObject var player: TBPlayer
-    private let minStr = NSLocalizedString("IntervalsView.min", value: "%d min", comment: "min")
+private struct TBPopoverTabDropDelegate: DropDelegate {
+    let targetTab: TBPopoverTab
+    let rowHeight: CGFloat
+    let nav: TBPopoverNavigation
+    @Binding var dropPosition: TBReorderPosition
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Stepper(value: $timer.workIntervalLength, in: 1 ... 120) {
-                HStack {
-                    Text(NSLocalizedString("IntervalsView.workIntervalLength.label",
-                                           value: "Work interval:",
-                                           comment: "Work interval label"))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(String.localizedStringWithFormat(minStr, timer.workIntervalLength))
-                        .monospacedDigit()
-                }
-            }
-            Stepper(value: $timer.shortRestIntervalLength, in: 1 ... 60) {
-                HStack {
-                    Text(NSLocalizedString("IntervalsView.shortRestIntervalLength.label",
-                                           value: "Short rest:",
-                                           comment: "Short rest interval label"))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(String.localizedStringWithFormat(minStr, timer.shortRestIntervalLength))
-                        .monospacedDigit()
-                }
-            }
-            Stepper(value: $timer.longRestIntervalLength, in: 1 ... 60) {
-                HStack {
-                    Text(NSLocalizedString("IntervalsView.longRestIntervalLength.label",
-                                           value: "Long rest:",
-                                           comment: "Long rest interval label"))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(String.localizedStringWithFormat(minStr, timer.longRestIntervalLength))
-                        .monospacedDigit()
-                }
-            }
-            .help(NSLocalizedString("IntervalsView.longRestIntervalLength.help",
-                                    value: "Duration of the lengthy break, taken after finishing work interval set",
-                                    comment: "Long rest interval hint"))
-            Stepper(value: $timer.workIntervalsInSet, in: 1 ... 10) {
-                HStack {
-                    Text(NSLocalizedString("IntervalsView.workIntervalsInSet.label",
-                                           value: "Intervals per set:",
-                                           comment: "Work intervals in a set label"))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(timer.workIntervalsInSet)")
-                        .monospacedDigit()
-                }
-            }
-            .help(NSLocalizedString("IntervalsView.workIntervalsInSet.help",
-                                    value: "Number of working intervals in the set, after which a lengthy break taken",
-                                    comment: "Work intervals in set hint"))
-
-            Divider().padding(.vertical, 2)
-
-            HStack {
-                Text("Audio:")
-                Picker("", selection: $player.audioModeRaw) {
-                    Text("Brown Noise").tag(BackgroundAudioMode.brownNoise.rawValue)
-                    Text("Lofi Radio").tag(BackgroundAudioMode.lofiRadio.rawValue)
-                    Text("Off").tag(BackgroundAudioMode.none.rawValue)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-            }
-
-            if player.audioMode != .none {
-                HStack(spacing: 6) {
-                    Text("Volume:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    VolumeSlider(volume: $player.musicVolume, maxVolume: 1.5)
-                    if player.audioMode == .brownNoise {
-                        Button(player.customBrownNoisePath.isEmpty ? "Custom..." : "Default") {
-                            if player.customBrownNoisePath.isEmpty {
-                                player.chooseCustomBrownNoiseFile()
-                            } else {
-                                player.resetToDefaultBrownNoise()
-                            }
-                        }
-                        .controlSize(.mini)
-                        .help(player.customBrownNoisePath.isEmpty ? "Choose custom audio file" : "Reset to built-in Academic Brown Noise")
-                    } else if player.audioMode == .lofiRadio {
-                        Button("Next") {
-                            player.nextLofiTrack()
-                        }
-                        .controlSize(.mini)
-                        .help("Next track")
-                        if player.lofiSource == .appleMusic {
-                            Button("Playlist") {
-                                player.openAppleMusicLofiPlaylist()
-                            }
-                            .controlSize(.mini)
-                            .help("Open Lofi Girl playlist in Apple Music")
-                        } else {
-                            Button("Folder") {
-                                player.revealLofiFolderInFinder()
-                            }
-                            .controlSize(.mini)
-                            .help("Open ~/.tomatobar/lofi to manage offline tracks")
-                        }
-                    }
-                }
-                if player.audioMode == .lofiRadio {
-                    HStack(spacing: 6) {
-                        Text("Source:")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Picker("", selection: $player.lofiSourceRaw) {
-                            Text("Apple Music").tag(LofiSourceMode.appleMusic.rawValue)
-                            Text("Offline (54m)").tag(LofiSourceMode.offline.rawValue)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.mini)
-                    }
-                }
-            }
-
-            Spacer().frame(minHeight: 0)
+    private func draggedTab() -> TBPopoverTab? {
+        guard let payload = TBDragHelper.activePayload,
+              payload.kind == "reorder-popover-tab",
+              let dragged = TBPopoverTab(rawValue: payload.id),
+              dragged != targetTab else {
+            return nil
         }
-        .padding(4)
+        return dragged
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggedTab() != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard draggedTab() != nil else {
+            dropPosition = .none
+            return
+        }
+        dropPosition = info.location.y > rowHeight * 0.5 ? .after : .before
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard draggedTab() != nil else {
+            dropPosition = .none
+            return DropProposal(operation: .forbidden)
+        }
+        dropPosition = info.location.y > rowHeight * 0.5 ? .after : .before
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        dropPosition = .none
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let insertAfter = info.location.y > rowHeight * 0.5
+        dropPosition = .none
+        guard draggedTab() != nil else { return false }
+        let providers = info.itemProviders(for: [.plainText])
+        return TBDragHelper.loadPayload(from: providers) { payload in
+            guard payload.kind == "reorder-popover-tab",
+                  let dragged = TBPopoverTab(rawValue: payload.id) else {
+                return
+            }
+            nav.reorderTab(dragged, relativeTo: targetTab, insertAfter: insertAfter)
+        }
     }
 }
 
-private struct SettingsView: View {
-    @EnvironmentObject var timer: TBTimer
-    @ObservedObject private var launchAtLogin = LaunchAtLogin.observable
+private struct SettingsTabOrderRow: View {
+    let tab: TBPopoverTab
+    @ObservedObject var nav: TBPopoverNavigation
+
+    @State private var isHovering = false
+    @State private var dropPos: TBReorderPosition = .none
+    @State private var rowHeight: CGFloat = 22
+
+    private var toggleBinding: Binding<Bool> {
+        Binding(
+            get: { nav.isVisible(tab) },
+            set: { nav.setVisible($0, for: tab) }
+        )
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            KeyboardShortcuts.Recorder(for: .startStopTimer) {
-                Text(NSLocalizedString("SettingsView.shortcut.label",
-                                       value: "Shortcut",
-                                       comment: "Shortcut label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            KeyboardShortcuts.Recorder(for: .openPlanner) {
-                Text("Open Planner")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Toggle(isOn: $timer.overtimeEnabled) {
-                Text(NSLocalizedString("SettingsView.overtimeEnabled.label",
-                                       value: "Continue counting in overtime",
-                                       comment: "Overtime mode label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.toggleStyle(.switch)
-            Toggle(isOn: $timer.stopOnScreenLock) {
-                Text(NSLocalizedString("SettingsView.stopOnScreenLock.label",
-                                       value: "Abort focus on screen lock",
-                                       comment: "Stop on screen lock label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.toggleStyle(.switch)
-            Toggle(isOn: $timer.stopAfterBreak) {
-                Text(NSLocalizedString("SettingsView.stopAfterBreak.label",
-                                       value: "Stop after break",
-                                       comment: "Stop after break label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.toggleStyle(.switch)
-            Toggle(isOn: $timer.showTimerInMenuBar) {
-                Text(NSLocalizedString("SettingsView.showTimerInMenuBar.label",
-                                       value: "Show timer in menu bar",
-                                       comment: "Show timer in menu bar label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.toggleStyle(.switch)
-                .onChange(of: timer.showTimerInMenuBar) { _ in
-                    timer.updateTimeLeft()
-                }
-            Toggle(isOn: $launchAtLogin.isEnabled) {
-                Text(NSLocalizedString("SettingsView.launchAtLogin.label",
-                                       value: "Launch at login",
-                                       comment: "Launch at login label"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.toggleStyle(.switch)
-            Spacer().frame(minHeight: 0)
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary.opacity(0.65))
+                .frame(width: 12)
+
+            Toggle(tab.label, isOn: toggleBinding)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .foregroundColor(nav.isVisible(tab) ? .primary : .secondary)
+
+            Spacer(minLength: 4)
         }
-        .padding(4)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            GeometryReader { geo in
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(isHovering ? Color.primary.opacity(0.05) : Color.clear)
+                    .onAppear { rowHeight = max(20, geo.size.height) }
+                    .onChange(of: geo.size.height) { h in rowHeight = max(20, h) }
+            }
+        )
+        .contentShape(Rectangle())
+        .overlay(alignment: .top) {
+            if dropPos == .before {
+                Rectangle().fill(Color.accentColor).frame(height: 2)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if dropPos == .after {
+                Rectangle().fill(Color.accentColor).frame(height: 2)
+            }
+        }
+        .onHover { isHovering = $0 }
+        .onDrag {
+            TBDragHelper.itemProvider(for: TBDragPayload(kind: "reorder-popover-tab", id: tab.rawValue, sourceDate: nil))
+        }
+        .onDrop(
+            of: [.plainText],
+            delegate: TBPopoverTabDropDelegate(
+                targetTab: tab,
+                rowHeight: rowHeight,
+                nav: nav,
+                dropPosition: $dropPos
+            )
+        )
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject var timer: TBTimer
+    @EnvironmentObject var player: TBPlayer
+    @ObservedObject var nav: TBPopoverNavigation
+    @ObservedObject private var launchAtLogin = LaunchAtLogin.observable
+    private let minStr = NSLocalizedString("IntervalsView.min", value: "%d min", comment: "min")
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Timer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .id("settings-timer")
+
+                    Stepper(value: $timer.workIntervalLength, in: 1 ... 120) {
+                        HStack {
+                            Text(NSLocalizedString("IntervalsView.workIntervalLength.label",
+                                                   value: "Work interval:",
+                                                   comment: "Work interval label"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(String.localizedStringWithFormat(minStr, timer.workIntervalLength))
+                                .monospacedDigit()
+                        }
+                    }
+                    Stepper(value: $timer.shortRestIntervalLength, in: 1 ... 60) {
+                        HStack {
+                            Text(NSLocalizedString("IntervalsView.shortRestIntervalLength.label",
+                                                   value: "Short rest:",
+                                                   comment: "Short rest interval label"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(String.localizedStringWithFormat(minStr, timer.shortRestIntervalLength))
+                                .monospacedDigit()
+                        }
+                    }
+                    Stepper(value: $timer.longRestIntervalLength, in: 1 ... 60) {
+                        HStack {
+                            Text(NSLocalizedString("IntervalsView.longRestIntervalLength.label",
+                                                   value: "Long rest:",
+                                                   comment: "Long rest interval label"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(String.localizedStringWithFormat(minStr, timer.longRestIntervalLength))
+                                .monospacedDigit()
+                        }
+                    }
+                    .help(NSLocalizedString("IntervalsView.longRestIntervalLength.help",
+                                            value: "Duration of the lengthy break, taken after finishing work interval set",
+                                            comment: "Long rest interval hint"))
+                    Stepper(value: $timer.workIntervalsInSet, in: 1 ... 10) {
+                        HStack {
+                            Text(NSLocalizedString("IntervalsView.workIntervalsInSet.label",
+                                                   value: "Intervals per set:",
+                                                   comment: "Work intervals in a set label"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("\(timer.workIntervalsInSet)")
+                                .monospacedDigit()
+                        }
+                    }
+                    .help(NSLocalizedString("IntervalsView.workIntervalsInSet.help",
+                                            value: "Number of working intervals in the set, after which a lengthy break taken",
+                                            comment: "Work intervals in set hint"))
+
+                    Divider().padding(.vertical, 2)
+
+                    Text("Audio")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .id("settings-audio")
+
+                    HStack {
+                        Text("Audio:")
+                        Picker("", selection: $player.audioModeRaw) {
+                            Text("Brown Noise").tag(BackgroundAudioMode.brownNoise.rawValue)
+                            Text("Lofi Radio").tag(BackgroundAudioMode.lofiRadio.rawValue)
+                            Text("Off").tag(BackgroundAudioMode.none.rawValue)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+
+                    if player.audioMode != .none {
+                        HStack(spacing: 6) {
+                            Text("Volume:")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            VolumeSlider(volume: $player.musicVolume, maxVolume: 1.5)
+                            if player.audioMode == .brownNoise {
+                                Button(player.customBrownNoisePath.isEmpty ? "Custom..." : "Default") {
+                                    if player.customBrownNoisePath.isEmpty {
+                                        player.chooseCustomBrownNoiseFile()
+                                    } else {
+                                        player.resetToDefaultBrownNoise()
+                                    }
+                                }
+                                .controlSize(.mini)
+                                .help(player.customBrownNoisePath.isEmpty ? "Choose custom audio file" : "Reset to built-in Academic Brown Noise")
+                            } else if player.audioMode == .lofiRadio {
+                                Button("Next") {
+                                    player.nextLofiTrack()
+                                }
+                                .controlSize(.mini)
+                                .help("Next track")
+                                if player.lofiSource == .appleMusic {
+                                    Button("Playlist") {
+                                        player.openAppleMusicLofiPlaylist()
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Open Lofi Girl playlist in Apple Music")
+                                } else {
+                                    Button("Folder") {
+                                        player.revealLofiFolderInFinder()
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Open ~/.tomatobar/lofi to manage offline tracks")
+                                }
+                            }
+                        }
+                        if player.audioMode == .lofiRadio {
+                            HStack(spacing: 6) {
+                                Text("Source:")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Picker("", selection: $player.lofiSourceRaw) {
+                                    Text("Apple Music").tag(LofiSourceMode.appleMusic.rawValue)
+                                    Text("Offline (54m)").tag(LofiSourceMode.offline.rawValue)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+
+                    Divider().padding(.vertical, 2)
+
+                    HStack(spacing: 6) {
+                        Text("Visible Tabs")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if nav.isCustomized {
+                            Button("Reset") {
+                                nav.resetTabs()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundColor(.accentColor)
+                        }
+                    }
+                    .id("settings-tabs")
+
+                    VStack(spacing: 1) {
+                        ForEach(nav.tabOrder) { tab in
+                            SettingsTabOrderRow(tab: tab, nav: nav)
+                        }
+                    }
+
+                    Divider().padding(.vertical, 2)
+
+                    Text("Shortcuts")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .id("settings-shortcuts")
+
+                    KeyboardShortcuts.Recorder(for: .startStopTimer) {
+                        Text(NSLocalizedString("SettingsView.shortcut.label",
+                                               value: "Shortcut",
+                                               comment: "Shortcut label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    KeyboardShortcuts.Recorder(for: .openPlanner) {
+                        Text("Open Planner")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if nav.showTabLexi {
+                        KeyboardShortcuts.Recorder(for: .openLexi) {
+                            Text("Open Lexi")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                    Divider().padding(.vertical, 2)
+
+                    Text("General")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .id("settings-general")
+
+                    Toggle(isOn: $timer.overtimeEnabled) {
+                        Text(NSLocalizedString("SettingsView.overtimeEnabled.label",
+                                               value: "Continue counting in overtime",
+                                               comment: "Overtime mode label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.toggleStyle(.switch)
+                    Toggle(isOn: $timer.stopOnScreenLock) {
+                        Text(NSLocalizedString("SettingsView.stopOnScreenLock.label",
+                                               value: "Abort focus on screen lock",
+                                               comment: "Stop on screen lock label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.toggleStyle(.switch)
+                    Toggle(isOn: $timer.stopAfterBreak) {
+                        Text(NSLocalizedString("SettingsView.stopAfterBreak.label",
+                                               value: "Stop after break",
+                                               comment: "Stop after break label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.toggleStyle(.switch)
+                    Toggle(isOn: $timer.showTimerInMenuBar) {
+                        Text(NSLocalizedString("SettingsView.showTimerInMenuBar.label",
+                                               value: "Show timer in menu bar",
+                                               comment: "Show timer in menu bar label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.toggleStyle(.switch)
+                        .onChange(of: timer.showTimerInMenuBar) { _ in
+                            timer.updateTimeLeft()
+                        }
+                    Toggle(isOn: $launchAtLogin.isEnabled) {
+                        Text(NSLocalizedString("SettingsView.launchAtLogin.label",
+                                               value: "Launch at login",
+                                               comment: "Launch at login label"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.toggleStyle(.switch)
+                }
+                .padding(4)
+            }
+            .onAppear {
+                if let anchor = nav.settingsScrollAnchor {
+                    DispatchQueue.main.async {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            proxy.scrollTo(anchor, anchor: .top)
+                        }
+                        nav.settingsScrollAnchor = nil
+                    }
+                }
+            }
+            .onChange(of: nav.settingsScrollToken) { _ in
+                if let anchor = nav.settingsScrollAnchor {
+                    DispatchQueue.main.async {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            proxy.scrollTo(anchor, anchor: .top)
+                        }
+                        nav.settingsScrollAnchor = nil
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -731,25 +922,424 @@ private struct StatsView: View {
     }
 }
 
-private enum ChildView {
-    case today, calendar, intervals, stats, settings
+enum TBPopoverTab: String, CaseIterable, Identifiable {
+    case today
+    case calendar
+    case lexi
+    case stats
+    case settings
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .today:
+            return "Today"
+        case .calendar:
+            return "Calendar"
+        case .lexi:
+            return "Lexi"
+        case .stats:
+            return NSLocalizedString("TBPopoverView.stats.label", value: "Stats", comment: "Stats label")
+        case .settings:
+            return NSLocalizedString("TBPopoverView.settings.label", value: "Settings", comment: "Settings label")
+        }
+    }
+
+    var isToggleable: Bool {
+        self != .settings
+    }
+
+    var contentHeight: CGFloat {
+        self == .lexi ? 320 : 232
+    }
+}
+
+final class TBPopoverNavigation: ObservableObject {
+    private enum Keys {
+        static let showToday = "showTabToday"
+        static let showCalendar = "showTabCalendar"
+        static let showLexi = "showTabLexi"
+        static let showStats = "showTabStats"
+        static let tabOrder = "popoverTabOrder"
+    }
+
+    static let defaultReorderableOrder: [TBPopoverTab] = [
+        .today, .calendar, .lexi, .stats
+    ]
+
+    private let defaults: UserDefaults
+
+    @Published var showTabToday: Bool {
+        didSet {
+            defaults.set(showTabToday, forKey: Keys.showToday)
+            ensureValidActiveTab()
+        }
+    }
+
+    @Published var showTabCalendar: Bool {
+        didSet {
+            defaults.set(showTabCalendar, forKey: Keys.showCalendar)
+            ensureValidActiveTab()
+        }
+    }
+
+    @Published var showTabLexi: Bool {
+        didSet {
+            defaults.set(showTabLexi, forKey: Keys.showLexi)
+            ensureValidActiveTab()
+        }
+    }
+
+    @Published var showTabStats: Bool {
+        didSet {
+            defaults.set(showTabStats, forKey: Keys.showStats)
+            ensureValidActiveTab()
+        }
+    }
+
+    @Published var tabOrder: [TBPopoverTab] {
+        didSet {
+            defaults.set(tabOrder.map(\.rawValue), forKey: Keys.tabOrder)
+        }
+    }
+
+    @Published var activeTab: TBPopoverTab
+    @Published var settingsScrollAnchor: String? = nil
+    @Published var settingsScrollToken: Int = 0
+
+    static func normalizeOrder(_ rawValues: [String]?) -> [TBPopoverTab] {
+        var result: [TBPopoverTab] = []
+        var seen: Set<TBPopoverTab> = []
+        let allowed = Set(defaultReorderableOrder)
+
+        for raw in rawValues ?? [] {
+            guard let tab = TBPopoverTab(rawValue: raw),
+                  allowed.contains(tab),
+                  !seen.contains(tab) else {
+                continue
+            }
+            seen.insert(tab)
+            result.append(tab)
+        }
+        for tab in defaultReorderableOrder where !seen.contains(tab) {
+            result.append(tab)
+        }
+        return result
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let today = defaults.object(forKey: Keys.showToday) as? Bool ?? true
+        let calendar = defaults.object(forKey: Keys.showCalendar) as? Bool ?? true
+        let lexi = defaults.object(forKey: Keys.showLexi) as? Bool ?? true
+        let stats = defaults.object(forKey: Keys.showStats) as? Bool ?? true
+        let order = Self.normalizeOrder(defaults.stringArray(forKey: Keys.tabOrder))
+
+        self.showTabToday = today
+        self.showTabCalendar = calendar
+        self.showTabLexi = lexi
+        self.showTabStats = stats
+        self.tabOrder = order
+
+        let firstVisible = order.first { tab in
+            switch tab {
+            case .today: return today
+            case .calendar: return calendar
+            case .lexi: return lexi
+            case .stats: return stats
+            case .settings: return true
+            }
+        }
+        self.activeTab = firstVisible ?? .settings
+    }
+
+    var visibleTabs: [TBPopoverTab] {
+        tabOrder.filter { isVisible($0) } + [.settings]
+    }
+
+    var isCustomized: Bool {
+        tabOrder != Self.defaultReorderableOrder
+            || !showTabToday
+            || !showTabCalendar
+            || !showTabLexi
+            || !showTabStats
+    }
+
+    func isVisible(_ tab: TBPopoverTab) -> Bool {
+        switch tab {
+        case .today: return showTabToday
+        case .calendar: return showTabCalendar
+        case .lexi: return showTabLexi
+        case .stats: return showTabStats
+        case .settings: return true
+        }
+    }
+
+    func setVisible(_ visible: Bool, for tab: TBPopoverTab) {
+        guard tab.isToggleable else { return }
+        switch tab {
+        case .today: showTabToday = visible
+        case .calendar: showTabCalendar = visible
+        case .lexi: showTabLexi = visible
+        case .stats: showTabStats = visible
+        case .settings: break
+        }
+    }
+
+    func moveTab(_ tab: TBPopoverTab, by offset: Int) {
+        guard let idx = tabOrder.firstIndex(of: tab) else { return }
+        let target = idx + offset
+        guard target >= 0 && target < tabOrder.count && target != idx else { return }
+        var updated = tabOrder
+        let item = updated.remove(at: idx)
+        updated.insert(item, at: target)
+        tabOrder = updated
+    }
+
+    func reorderTab(_ dragged: TBPopoverTab, relativeTo target: TBPopoverTab, insertAfter: Bool) {
+        guard dragged != target,
+              let srcIdx = tabOrder.firstIndex(of: dragged),
+              tabOrder.contains(target) else {
+            return
+        }
+        var updated = tabOrder
+        updated.remove(at: srcIdx)
+        guard let targetIdx = updated.firstIndex(of: target) else { return }
+        let insertIdx = insertAfter ? targetIdx + 1 : targetIdx
+        updated.insert(dragged, at: insertIdx)
+        tabOrder = updated
+    }
+
+    func resetTabs() {
+        tabOrder = Self.defaultReorderableOrder
+        showTabToday = true
+        showTabCalendar = true
+        showTabLexi = true
+        showTabStats = true
+    }
+
+    func openSettings(scrollTo anchor: String? = nil) {
+        settingsScrollAnchor = anchor
+        activeTab = .settings
+        settingsScrollToken &+= 1
+    }
+
+    func ensureValidActiveTab() {
+        if !isVisible(activeTab) {
+            activeTab = visibleTabs.first ?? .settings
+        }
+    }
+}
+
+private struct TBPopoverTabButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    private var selectedFill: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.18)
+            : Color(NSColor.controlBackgroundColor)
+    }
+
+    private var selectedStroke: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.14)
+            : Color.primary.opacity(0.10)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                .foregroundColor(isSelected ? .primary : .secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 5.5)
+                        .fill(
+                            isSelected
+                                ? selectedFill
+                                : (isHovered ? Color.primary.opacity(0.045) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5.5)
+                                .strokeBorder(
+                                    isSelected ? selectedStroke : Color.clear,
+                                    lineWidth: 0.5
+                                )
+                        )
+                        .shadow(
+                            color: isSelected ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.10) : Color.clear,
+                            radius: 1,
+                            x: 0,
+                            y: 0.5
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5.5))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct TBPopoverTabBar: View {
+    @ObservedObject var nav: TBPopoverNavigation
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(nav.visibleTabs) { tab in
+                TBPopoverTabButton(
+                    title: tab.label,
+                    isSelected: nav.activeTab == tab
+                ) {
+                    nav.activeTab = tab
+                }
+            }
+        }
+        .padding(2)
+        .frame(maxWidth: .infinity)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color.primary.opacity(0.07))
+        )
+    }
+}
+
+private struct LexiPopoverView: View {
+    @ObservedObject var lexi: TBLexiStore
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+
+                TextField("Look up English or Chinese...", text: $lexi.query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        lexi.lookup()
+                    }
+
+                if !lexi.query.isEmpty {
+                    Button {
+                        lexi.clear()
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(NSColor.textBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+            )
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let errorText = lexi.errorText {
+                        Label(errorText, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    } else if let result = lexi.result {
+                        HStack(spacing: 6) {
+                            Text(result.direction)
+                            Text("Dictionary")
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                        TBDictEntryView(entry: result.entry)
+                    } else {
+                        Text("Type an English or Chinese word and press Return.\nLanguage direction is detected automatically.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 6)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 2)
+                .padding(.vertical, 2)
+            }
+
+            if !lexi.bilingualAvailable {
+                Divider()
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text("Enable 'Simplified Chinese – English' in Dictionary.app for full definitions.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(4)
+        .onAppear {
+            lexi.ensureAvailabilityChecked()
+            DispatchQueue.main.async {
+                searchFocused = true
+            }
+        }
+        .onChange(of: lexi.focusRequestToken) { _ in
+            DispatchQueue.main.async {
+                searchFocused = true
+            }
+        }
+    }
 }
 
 struct TBPopoverView: View {
     @ObservedObject var timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
+    @ObservedObject var nav: TBPopoverNavigation
+    @ObservedObject var lexi: TBLexiStore
     @ObservedObject var log = logger
     @State private var buttonHovered = false
-    @State private var activeChildView = ChildView.today
 
     private var startLabel = NSLocalizedString("TBPopoverView.start.label", value: "Start Focus", comment: "Start label")
     private var stopLabel = NSLocalizedString("TBPopoverView.stop.label", value: "Stop", comment: "Stop label")
     private var startRestLabel = NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start rest label")
     private var skipRestLabel = NSLocalizedString("TBPopoverView.skipRest.label", value: "Start Focus", comment: "Skip rest label")
 
-    init(timer: TBTimer, planner: TBPlannerStore) {
+    init(
+        timer: TBTimer,
+        planner: TBPlannerStore,
+        nav: TBPopoverNavigation = TBPopoverNavigation(),
+        lexi: TBLexiStore = TBLexiStore()
+    ) {
         self.timer = timer
         self.planner = planner
+        self.nav = nav
+        self.lexi = lexi
     }
 
     private var liveTodayWorkSeconds: Int {
@@ -879,7 +1469,7 @@ struct TBPopoverView: View {
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 Button {
-                    activeChildView = .intervals
+                    nav.openSettings(scrollTo: "settings-audio")
                 } label: {
                     Text(timer.player.audioMode.displayName)
                         .font(.caption2)
@@ -902,46 +1492,29 @@ struct TBPopoverView: View {
                 .keyboardShortcut("d")
             }
 
-            // Row 4: 5-Segment Control
-            Picker("", selection: $activeChildView) {
-                Text("Today").tag(ChildView.today)
-                Text("Calendar").tag(ChildView.calendar)
-                Text(NSLocalizedString("TBPopoverView.intervals.label",
-                                       value: "Timer",
-                                       comment: "Intervals label")).tag(ChildView.intervals)
-                Text(NSLocalizedString("TBPopoverView.stats.label",
-                                       value: "Stats",
-                                       comment: "Stats label")).tag(ChildView.stats)
-                Text(NSLocalizedString("TBPopoverView.settings.label",
-                                       value: "Settings",
-                                       comment: "Settings label")).tag(ChildView.settings)
-            }
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
-            .pickerStyle(.segmented)
-            .controlSize(.small)
+            // Row 4: Proportional Native-Style Tab Bar
+            TBPopoverTabBar(nav: nav)
 
             // Row 5: Content GroupBox
             GroupBox {
-                switch activeChildView {
+                switch nav.activeTab {
                 case .today:
                     TodayPopoverView(planner: planner)
                         .environmentObject(timer)
                 case .calendar:
                     CalendarPopoverView(planner: planner)
-                case .intervals:
-                    IntervalsView()
-                        .environmentObject(timer)
-                        .environmentObject(timer.player)
+                case .lexi:
+                    LexiPopoverView(lexi: lexi)
                 case .stats:
                     StatsView(planner: planner)
                         .environmentObject(timer)
                 case .settings:
-                    SettingsView()
+                    SettingsView(nav: nav)
                         .environmentObject(timer)
+                        .environmentObject(timer.player)
                 }
             }
-            .frame(height: 232)
+            .frame(height: nav.activeTab.contentHeight)
 
             // Row 6: System Footer
             Group {
@@ -968,7 +1541,13 @@ struct TBPopoverView: View {
                 .keyboardShortcut("q")
             }
         }
-        .frame(width: 312)
+        .frame(width: 344)
         .padding(12)
+        .onChange(of: nav.activeTab) { newTab in
+            TBStatusItem.shared?.updatePopoverSize(for: newTab)
+            if newTab == .lexi {
+                lexi.requestFocus()
+            }
+        }
     }
 }

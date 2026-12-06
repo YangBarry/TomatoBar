@@ -1,19 +1,21 @@
 # TomatoBar
 
-A native macOS menu bar Pomodoro timer, monthly task planner, focus audio player, and plain-text session logger. Built for macOS 13+ as a custom edition of [ivoronin/TomatoBar](https://github.com/ivoronin/TomatoBar).
+A native macOS menu bar Pomodoro timer, monthly task planner, offline Chinese–English dictionary, focus audio player, and plain-text session logger. Built for macOS 13+ as a custom edition of [ivoronin/TomatoBar](https://github.com/ivoronin/TomatoBar).
 
 ## Features
 
 ### 1. Pomodoro Timer & Overtime Count-Up
-- **Customizable Intervals**: Defaults to 30-minute focus, 5-minute short rest, and 15-minute long rest (4 intervals per set), all adjustable in the **Timer** tab.
+- **Customizable Intervals**: Defaults to 30-minute focus, 5-minute short rest, and 15-minute long rest (4 intervals per set), all adjustable under **Settings › Timer**.
 - **Overtime Count-Up**: When a focus countdown reaches `00:00`, TomatoBar chimes once and continues counting up in overtime (`+00:01`, `+00:02`, ...) while keeping your focus audio playing until you start a break or stop to idle.
-- **Workflow Controls**: Configurable **Continue counting in overtime**, **Abort focus on screen lock**, **Stop after break**, **Show timer in menu bar**, **Launch at login**, global keyboard shortcuts (**Shortcut** for timer start/stop and **Open Planner**), and `tomatobar://` URL scheme support.
+- **Workflow Controls**: Configurable **Continue counting in overtime**, **Abort focus on screen lock**, **Stop after break**, **Show timer in menu bar**, **Launch at login**, global keyboard shortcuts (**Shortcut** for timer start/stop, **Open Planner**, and optional **Open Lexi**), and `tomatobar://` URL scheme support (`startstop`, `startrest`, `stop`, `planner`, `lexi`).
 
-### 2. Menu Bar Popover (`Today` | `Calendar` | `Timer` | `Stats` | `Settings`)
-- **Active Task Picker**: Switch between `Free Focus` and any active scheduled or pending task directly from the popover header, or open the full Planner window with **Planner** (`⌘D`).
+### 2. Menu Bar Popover (`Today` | `Calendar` | `Lexi` | `Stats` | `Settings`)
+- **Active Task Picker & Header Actions**: Switch between `Free Focus` and any active scheduled or pending task directly from the popover header, click the audio badge to jump to **Settings › Audio**, or open the full Planner window with **Planner** (`⌘D`).
 - **Today**: Check off today's tasks, set the active focus task, drag to reorder, quick-add tasks, inline rename, and triage unfinished tasks carried over from yesterday.
 - **Calendar**: Pure read-only monthly calendar for quick date and weekday lookup, featuring centered `< Month Year >` controls and a **Today** button.
+- **Lexi**: Built-in offline bilingual Chinese–English dictionary powered by macOS `DictionaryServices` (zero API keys, zero network calls). Automatically detects `EN → ZH` and `ZH → EN` direction, guards against pinyin false matches, strips inline pinyin, formats multi-sense entries cleanly, and preserves your last lookup across tab switches. Enable "Simplified Chinese – English" in macOS Dictionary.app for full bilingual definitions.
 - **Stats**: Live today focus total, per-task breakdown bars, recent daily history, and quick **Copy Path** / **Open Folder** actions for `~/.tomatobar/`.
+- **Settings**: Unified scrollable panel combining **Timer** intervals, **Audio** controls, **Visible Tabs** (show/hide checkboxes and drag-and-drop reordering for `Today`, `Calendar`, `Lexi`, and `Stats`, with `Settings` pinned rightmost and one-click `Reset`), **Shortcuts**, and **General** toggles.
 
 ### 3. Monthly Planner Window
 A three-pane native macOS window (`min 980×600`) designed for daily execution and monthly visibility:

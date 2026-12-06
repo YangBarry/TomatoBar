@@ -16,9 +16,14 @@ let package = Package(
         .package(url: "https://github.com/ReactKit/SwiftState", branch: "swift/5.0")
     ],
     targets: [
+        .target(
+            name: "CDictionary",
+            path: "CDictionary"
+        ),
         .executableTarget(
             name: "TomatoBar",
             dependencies: [
+                "CDictionary",
                 "LaunchAtLogin",
                 "KeyboardShortcuts",
                 "SwiftState"
@@ -31,6 +36,9 @@ let package = Package(
             ],
             resources: [
                 .process("en.lproj")
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreServices")
             ]
         )
     ]

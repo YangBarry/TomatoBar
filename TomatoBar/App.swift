@@ -31,20 +31,24 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
     private var statusBarItem: NSStatusItem?
     private var plannerWindow: NSWindow?
     public let timer = TBTimer()
+    public let popoverNav = TBPopoverNavigation()
+    public let lexiStore = TBLexiStore()
     static var shared: TBStatusItem!
 
     func applicationDidFinishLaunching(_: Notification) {
         setupMainMenu()
 
-        let view = TBPopoverView(timer: timer, planner: plannerStore)
+        let view = TBPopoverView(
+            timer: timer,
+            planner: plannerStore,
+            nav: popoverNav,
+            lexi: lexiStore
+        )
 
         popover.behavior = .transient
         popover.contentViewController = NSViewController()
         popover.contentViewController?.view = NSHostingView(rootView: view)
-        if let contentViewController = popover.contentViewController {
-            popover.contentSize.height = max(420, contentViewController.view.intrinsicContentSize.height)
-            popover.contentSize.width = 336
-        }
+        updatePopoverSize(for: popoverNav.activeTab, async: false)
 
         statusBarItem = NSStatusBar.system.statusItem(
             withLength: NSStatusItem.variableLength
@@ -116,13 +120,49 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
         }
     }
 
+    func updatePopoverSize(for tab: TBPopoverTab, async: Bool = true) {
+        let apply = { [weak self] in
+            guard let self, let view = self.popover.contentViewController?.view else { return }
+            view.layoutSubtreeIfNeeded()
+            let fittedHeight = max(420, ceil(view.fittingSize.height))
+            self.popover.contentSize = NSSize(width: 368, height: fittedHeight)
+        }
+        if async {
+            DispatchQueue.main.async(execute: apply)
+        } else {
+            apply()
+        }
+    }
+
     func showPopover(_: AnyObject?) {
         plannerStore.refreshTodayDate()
         logger.recomputeStatsIfDayChanged()
+        popoverNav.ensureValidActiveTab()
+        updatePopoverSize(for: popoverNav.activeTab, async: false)
         if let button = statusBarItem?.button {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
             NSApp.activate(ignoringOtherApps: true)
             popover.contentViewController?.view.window?.makeKey()
+            if popoverNav.activeTab == .lexi {
+                lexiStore.requestFocus()
+            }
+        }
+    }
+
+    func showLexiPopover() {
+        guard popoverNav.showTabLexi else { return }
+        popoverNav.activeTab = .lexi
+        lexiStore.requestFocus()
+        updatePopoverSize(for: .lexi, async: false)
+        showPopover(nil)
+    }
+
+    func toggleLexiPopover() {
+        guard popoverNav.showTabLexi else { return }
+        if popover.isShown && popoverNav.activeTab == .lexi && NSApp.isActive {
+            closePopover(nil)
+        } else {
+            showLexiPopover()
         }
     }
 
