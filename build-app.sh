@@ -26,12 +26,10 @@ for bundle in "$BIN_DIR"/*.bundle; do
     fi
 done
 
-# Copy localization folders directly into Resources as well
-for lproj in TomatoBar/*.lproj; do
-    if [ -d "$lproj" ]; then
-        cp -R "$lproj" "$RESOURCES_DIR/"
-    fi
-done
+# Copy English localization folder directly into Resources
+if [ -d "TomatoBar/en.lproj" ]; then
+    cp -R "TomatoBar/en.lproj" "$RESOURCES_DIR/"
+fi
 
 # Copy audio assets
 cp TomatoBar/Assets.xcassets/windup.dataset/windup.wav "$RESOURCES_DIR/windup.wav"
@@ -59,7 +57,7 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh-Hans</string>
+    <string>en</string>
     <key>CFBundleExecutable</key>
     <string>TomatoBar</string>
     <key>CFBundleIconFile</key>
@@ -73,9 +71,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.1.0</string>
+    <string>4.0.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import LaunchAtLogin
 
@@ -28,17 +29,21 @@ struct TBApp: App {
 class TBStatusItem: NSObject, NSApplicationDelegate {
     private var popover = NSPopover()
     private var statusBarItem: NSStatusItem?
+    private var plannerWindow: NSWindow?
+    public let timer = TBTimer()
     static var shared: TBStatusItem!
 
     func applicationDidFinishLaunching(_: Notification) {
-        let view = TBPopoverView()
+        setupMainMenu()
+
+        let view = TBPopoverView(timer: timer, planner: plannerStore)
 
         popover.behavior = .transient
         popover.contentViewController = NSViewController()
         popover.contentViewController?.view = NSHostingView(rootView: view)
         if let contentViewController = popover.contentViewController {
-            popover.contentSize.height = contentViewController.view.intrinsicContentSize.height
-            popover.contentSize.width = 292
+            popover.contentSize.height = max(420, contentViewController.view.intrinsicContentSize.height)
+            popover.contentSize.width = 336
         }
 
         statusBarItem = NSStatusBar.system.statusItem(
@@ -47,6 +52,37 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
         statusBarItem?.button?.imagePosition = .imageLeft
         setIcon(name: .idle)
         statusBarItem?.button?.action = #selector(TBStatusItem.togglePopover(_:))
+    }
+
+    /// Standard App/Edit/Window menu so Cmd+C/V/X/A/Z/W work inside TextFields for LSUIElement apps.
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit TomatoBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     func setTitle(title: String?) {
@@ -81,8 +117,11 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
     }
 
     func showPopover(_: AnyObject?) {
+        plannerStore.refreshTodayDate()
+        logger.recomputeStatsIfDayChanged()
         if let button = statusBarItem?.button {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
+            NSApp.activate(ignoringOtherApps: true)
             popover.contentViewController?.view.window?.makeKey()
         }
     }
@@ -96,6 +135,39 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
             closePopover(sender)
         } else {
             showPopover(sender)
+        }
+    }
+
+    func showPlannerWindow() {
+        plannerStore.refreshTodayDate()
+        logger.recomputeStatsIfDayChanged()
+        closePopover(nil)
+        if plannerWindow == nil {
+            let rootView = TBPlannerWindowView(timer: timer, planner: plannerStore)
+            let hosting = NSHostingController(rootView: rootView)
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "TomatoBar"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.minSize = NSSize(width: 980, height: 600)
+            window.setContentSize(NSSize(width: 1120, height: 720))
+            window.center()
+            window.isReleasedWhenClosed = false
+            window.setFrameAutosaveName("TBPlannerWindow")
+            plannerWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        plannerWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func closePlannerWindow() {
+        plannerWindow?.orderOut(nil)
+    }
+
+    func togglePlannerWindow() {
+        if let win = plannerWindow, win.isVisible && win.isKeyWindow {
+            closePlannerWindow()
+        } else {
+            showPlannerWindow()
         }
     }
 }

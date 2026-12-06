@@ -39,12 +39,12 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
 
         let actionSkipRest = UNNotificationAction(
             identifier: TBNotification.Action.skipRest.rawValue,
-            title: NSLocalizedString("TBTimer.onRestStart.skip.title", comment: "Skip"),
+            title: NSLocalizedString("TBTimer.onRestStart.skip.title", value: "Skip", comment: "Skip"),
             options: []
         )
         let actionStartRest = UNNotificationAction(
             identifier: TBNotification.Action.startRest.rawValue,
-            title: NSLocalizedString("TBPopoverView.startRest.label", value: "开始休息", comment: "Start Break"),
+            title: NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start Break"),
             options: []
         )
 

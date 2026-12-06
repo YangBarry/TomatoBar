@@ -15,9 +15,9 @@ enum BackgroundAudioMode: String, CaseIterable, Identifiable {
         case .brownNoise:
             return "Brown Noise"
         case .lofiRadio:
-            return "Lofi Hip Hop"
+            return "Lofi Radio"
         case .none:
-            return "无背景音"
+            return "Off"
         }
     }
 }
@@ -373,15 +373,15 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func updateLofiStatusLabel() {
         if lofiSource == .appleMusic {
-            lofiStatusText = "Apple Music: Lofi Girl 官方歌单"
+            lofiStatusText = "Apple Music: Lofi Girl Playlist"
             return
         }
         if offlineLofiFiles.isEmpty {
-            lofiStatusText = "未找到离线音频 (~/.tomatobar/lofi)"
+            lofiStatusText = "No offline audio found (~/.tomatobar/lofi)"
         } else {
             let safeIdx = currentLofiTrackIndex % offlineLofiFiles.count
             let name = offlineLofiFiles[safeIdx].deletingPathExtension().lastPathComponent
-            lofiStatusText = "离线 (\(safeIdx + 1)/\(offlineLofiFiles.count)): \(name)"
+            lofiStatusText = "Offline (\(safeIdx + 1)/\(offlineLofiFiles.count)): \(name)"
         }
     }
 
@@ -759,7 +759,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
                     if errorDict != nil {
                         self.openAppleMusicLofiPlaylist()
                     } else if let str = result.stringValue, str == "played" {
-                        self.lofiStatusText = "Apple Music: 正在播放 Lofi Girl"
+                        self.lofiStatusText = "Apple Music: Playing Lofi Girl"
                     }
                 }
             }
@@ -833,7 +833,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func startOfflineLofi() {
         reloadOfflineLofiPlaylist()
         guard !offlineLofiFiles.isEmpty else {
-            lofiStatusText = "请将 MP3 放入 ~/.tomatobar/lofi"
+            lofiStatusText = "Add MP3 files to ~/.tomatobar/lofi"
             return
         }
 
@@ -865,7 +865,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }
             updateLofiStatusLabel()
         } catch {
-            lofiStatusText = "加载失败: \(fileURL.lastPathComponent)"
+            lofiStatusText = "Failed to load: \(fileURL.lastPathComponent)"
         }
     }
 
@@ -900,7 +900,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func chooseCustomBrownNoiseFile() {
         let panel = NSOpenPanel()
-        panel.title = "选择自定义 Brown Noise 音频文件"
+        panel.title = "Choose Custom Brown Noise Audio File"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true

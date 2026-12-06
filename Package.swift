@@ -30,9 +30,7 @@ let package = Package(
                 "Assets.xcassets"
             ],
             resources: [
-                .process("en.lproj"),
-                .process("zh-Hans.lproj"),
-                .process("ko.lproj")
+                .process("en.lproj")
             ]
         )
     ]
