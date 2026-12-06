@@ -544,6 +544,7 @@ struct SettingsView: View {
     @EnvironmentObject var player: TBPlayer
     @ObservedObject var nav: TBPopoverNavigation
     @ObservedObject private var launchAtLogin = LaunchAtLogin.observable
+    @ObservedObject private var log = logger
     private let minStr = NSLocalizedString("IntervalsView.min", value: "%d min", comment: "min")
 
     var body: some View {
@@ -761,6 +762,43 @@ struct SettingsView: View {
                                                comment: "Launch at login label"))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }.toggleStyle(.switch)
+
+                    Divider().padding(.vertical, 2)
+
+                    HStack(spacing: 6) {
+                        Text("Data Folder")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if TBStorageConfig.isUsingCustomDataDirectory()
+                            || log.dataDirectoryURL.standardizedFileURL != TBStorageConfig.defaultDataDirectoryURL().standardizedFileURL {
+                            Button("Reset") {
+                                TBStatusItem.shared?.applyDataDirectorySelection(nil)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundColor(.accentColor)
+                        }
+                    }
+                    .id("settings-data-folder")
+
+                    Text(log.displayDataDirectoryPath)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 6) {
+                        Button("Choose...") {
+                            TBStatusItem.shared?.chooseCustomDataDirectory()
+                        }
+                        .controlSize(.small)
+
+                        Button("Open Folder") {
+                            log.revealDataFolderInFinder()
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 .padding(4)
             }
@@ -906,10 +944,11 @@ private struct StatsView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("~/.tomatobar/sessions.jsonl & planner.json")
+                Text("\(log.displayDataDirectoryPath)/")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
 
                 HStack(spacing: 6) {
                     Button(copiedToast ? "Copied ✓" : "Copy Path") {

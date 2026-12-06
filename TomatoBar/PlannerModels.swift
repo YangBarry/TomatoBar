@@ -25,6 +25,11 @@ struct TBTask: Codable, Identifiable, Equatable {
     var order: Int
     let createdAt: String         // ISO-8601
     var completedAt: String?      // ISO-8601
+    var updatedAt: String?        // ISO-8601 UTC timestamp for multi-device merge
+
+    var effectiveUpdatedAt: String? {
+        updatedAt ?? completedAt ?? createdAt
+    }
 
     init(
         id: String,
@@ -37,7 +42,8 @@ struct TBTask: Codable, Identifiable, Equatable {
         note: String? = nil,
         order: Int,
         createdAt: String,
-        completedAt: String?
+        completedAt: String?,
+        updatedAt: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -50,6 +56,7 @@ struct TBTask: Codable, Identifiable, Equatable {
         self.order = order
         self.createdAt = createdAt
         self.completedAt = completedAt
+        self.updatedAt = updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -65,6 +72,7 @@ struct TBTask: Codable, Identifiable, Equatable {
         order = try container.decode(Int.self, forKey: .order)
         createdAt = try container.decode(String.self, forKey: .createdAt)
         completedAt = try container.decodeIfPresent(String.self, forKey: .completedAt)
+        updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -79,6 +87,7 @@ struct TBTask: Codable, Identifiable, Equatable {
         case order
         case createdAt = "created_at"
         case completedAt = "completed_at"
+        case updatedAt = "updated_at"
     }
 }
 
@@ -87,22 +96,41 @@ struct TBEventAnchor: Codable, Identifiable, Equatable {
     var title: String
     var startDate: String         // YYYY-MM-DD
     var endDate: String           // YYYY-MM-DD (>= startDate)
+    var updatedAt: String? = nil  // ISO-8601 UTC timestamp for multi-device merge
+
+    init(
+        id: String,
+        title: String,
+        startDate: String,
+        endDate: String,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.startDate = startDate
+        self.endDate = endDate
+        self.updatedAt = updatedAt
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
         case title
         case startDate = "start_date"
         case endDate = "end_date"
+        case updatedAt = "updated_at"
     }
 }
 
-struct TBPlannerData: Codable {
+struct TBPlannerData: Codable, Equatable {
     var schemaVersion: Int = 1
     var tasks: [TBTask]
     var events: [TBEventAnchor]
     var activeTaskId: String?
     var labelOrder: [String]?
     var customLabels: [String]? // Legacy backward compatibility
+    var updatedAt: String? = nil
+    var deletedTasks: [String: String]? = nil
+    var deletedEvents: [String: String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -111,6 +139,335 @@ struct TBPlannerData: Codable {
         case activeTaskId = "active_task_id"
         case labelOrder = "label_order"
         case customLabels = "custom_labels"
+        case updatedAt = "updated_at"
+        case deletedTasks = "deleted_tasks"
+        case deletedEvents = "deleted_events"
+    }
+
+    static func normalizedLabelOrder(
+        primary: [String]?,
+        secondary: [String]? = nil,
+        legacyCustomLabels: [String]? = nil,
+        tasks: [TBTask]
+    ) -> [String] {
+        var resolvedOrder: [String]
+        if let savedOrder = primary, !savedOrder.isEmpty {
+            resolvedOrder = savedOrder
+        } else {
+            let seedWithoutOther = TBTask.seedLabels.filter { $0 != TBTask.defaultLabel }
+            let extra = (legacyCustomLabels ?? []).filter { !TBTask.seedLabels.contains($0) }
+            resolvedOrder = seedWithoutOther + extra + [TBTask.defaultLabel]
+        }
+
+        var seen = Set<String>()
+        var cleanOrder: [String] = []
+        for lbl in resolvedOrder {
+            let trimmed = lbl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !seen.contains(trimmed) {
+                seen.insert(trimmed)
+                cleanOrder.append(trimmed)
+            }
+        }
+
+        let appendBeforeDefault: (String) -> Void = { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { return }
+            seen.insert(trimmed)
+            if let otherIdx = cleanOrder.firstIndex(of: TBTask.defaultLabel) {
+                cleanOrder.insert(trimmed, at: otherIdx)
+            } else {
+                cleanOrder.append(trimmed)
+            }
+        }
+
+        for lbl in secondary ?? [] {
+            appendBeforeDefault(lbl)
+        }
+        for t in tasks {
+            appendBeforeDefault(t.label)
+        }
+        if !seen.contains(TBTask.defaultLabel) {
+            cleanOrder.append(TBTask.defaultLabel)
+        }
+        return cleanOrder
+    }
+
+    static func pruneTombstones(_ raw: [String: String], now: Date = Date(), retentionDays: Double = 90) -> [String: String] {
+        let cutoff = now.addingTimeInterval(-retentionDays * 86400)
+        var kept: [String: String] = [:]
+        for (id, ts) in raw {
+            if let dt = TBDateUtil.parseISODate(ts) {
+                if dt >= cutoff {
+                    kept[id] = ts
+                }
+            } else {
+                kept[id] = ts
+            }
+        }
+        return kept
+    }
+
+    static func merged(local: TBPlannerData, remote: TBPlannerData, now: Date = Date()) -> TBPlannerData {
+        // 1. Merge tombstones (newest deletion timestamp per entity) and prune >90-day tombstones
+        var mergedDeletedTasks = remote.deletedTasks ?? [:]
+        for (id, ts) in local.deletedTasks ?? [:] {
+            if let existing = mergedDeletedTasks[id] {
+                if TBDateUtil.isNewer(ts, than: existing) {
+                    mergedDeletedTasks[id] = ts
+                }
+            } else {
+                mergedDeletedTasks[id] = ts
+            }
+        }
+        mergedDeletedTasks = pruneTombstones(mergedDeletedTasks, now: now)
+
+        var mergedDeletedEvents = remote.deletedEvents ?? [:]
+        for (id, ts) in local.deletedEvents ?? [:] {
+            if let existing = mergedDeletedEvents[id] {
+                if TBDateUtil.isNewer(ts, than: existing) {
+                    mergedDeletedEvents[id] = ts
+                }
+            } else {
+                mergedDeletedEvents[id] = ts
+            }
+        }
+        mergedDeletedEvents = pruneTombstones(mergedDeletedEvents, now: now)
+
+        // 2. Merge tasks by ID (LWW-Element-Set)
+        let localTasksById = Dictionary(local.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, b in
+            TBDateUtil.isNewer(b.effectiveUpdatedAt, than: a.effectiveUpdatedAt) ? b : a
+        })
+        let remoteTasksById = Dictionary(remote.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, b in
+            TBDateUtil.isNewer(b.effectiveUpdatedAt, than: a.effectiveUpdatedAt) ? b : a
+        })
+        let allTaskIds = Set(localTasksById.keys).union(remoteTasksById.keys)
+
+        var mergedTasks: [TBTask] = []
+        mergedTasks.reserveCapacity(allTaskIds.count)
+        for id in allTaskIds {
+            let winner: TBTask
+            switch (localTasksById[id], remoteTasksById[id]) {
+            case (let l?, let r?):
+                winner = TBDateUtil.isNewer(l.effectiveUpdatedAt, than: r.effectiveUpdatedAt) ? l : r
+            case (let l?, nil):
+                winner = l
+            case (nil, let r?):
+                winner = r
+            case (nil, nil):
+                continue
+            }
+
+            if let deletedAt = mergedDeletedTasks[id],
+               !TBDateUtil.isNewer(winner.effectiveUpdatedAt, than: deletedAt) {
+                continue
+            }
+            mergedDeletedTasks.removeValue(forKey: id)
+            mergedTasks.append(winner)
+        }
+        mergedTasks.sort { a, b in
+            if a.order != b.order { return a.order < b.order }
+            if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+            return a.id < b.id
+        }
+
+        // 3. Merge events by ID (LWW-Element-Set)
+        let localEventsById = Dictionary(local.events.map { ($0.id, $0) }, uniquingKeysWith: { a, b in
+            TBDateUtil.isNewer(b.updatedAt, than: a.updatedAt) ? b : a
+        })
+        let remoteEventsById = Dictionary(remote.events.map { ($0.id, $0) }, uniquingKeysWith: { a, b in
+            TBDateUtil.isNewer(b.updatedAt, than: a.updatedAt) ? b : a
+        })
+        let allEventIds = Set(localEventsById.keys).union(remoteEventsById.keys)
+
+        var mergedEvents: [TBEventAnchor] = []
+        mergedEvents.reserveCapacity(allEventIds.count)
+        for id in allEventIds {
+            let winner: TBEventAnchor
+            switch (localEventsById[id], remoteEventsById[id]) {
+            case (let l?, let r?):
+                winner = TBDateUtil.isNewer(l.updatedAt, than: r.updatedAt) ? l : r
+            case (let l?, nil):
+                winner = l
+            case (nil, let r?):
+                winner = r
+            case (nil, nil):
+                continue
+            }
+
+            if let deletedAt = mergedDeletedEvents[id],
+               !TBDateUtil.isNewer(winner.updatedAt, than: deletedAt) {
+                continue
+            }
+            mergedDeletedEvents.removeValue(forKey: id)
+            mergedEvents.append(winner)
+        }
+        mergedEvents.sort { a, b in
+            if a.startDate != b.startDate { return a.startDate < b.startDate }
+            if a.title != b.title { return a.title < b.title }
+            return a.id < b.id
+        }
+
+        // 4. Merge metadata (labelOrder, activeTaskId, top-level updatedAt)
+        let localMetaNewer = TBDateUtil.isNewer(local.updatedAt, than: remote.updatedAt)
+        let primaryLabelOrder = localMetaNewer ? local.labelOrder : remote.labelOrder
+        let secondaryLabelOrder = localMetaNewer ? remote.labelOrder : local.labelOrder
+        let legacyLabels = localMetaNewer ? (local.customLabels ?? remote.customLabels) : (remote.customLabels ?? local.customLabels)
+        let mergedLabelOrder = normalizedLabelOrder(
+            primary: primaryLabelOrder,
+            secondary: secondaryLabelOrder,
+            legacyCustomLabels: legacyLabels,
+            tasks: mergedTasks
+        )
+
+        let candidateActiveId = localMetaNewer ? local.activeTaskId : remote.activeTaskId
+        let mergedActiveTaskId: String?
+        if let aid = candidateActiveId, mergedTasks.contains(where: { $0.id == aid && !$0.isDone }) {
+            mergedActiveTaskId = aid
+        } else {
+            mergedActiveTaskId = nil
+        }
+
+        let mergedUpdatedAt = localMetaNewer ? local.updatedAt : (remote.updatedAt ?? local.updatedAt)
+
+        return TBPlannerData(
+            schemaVersion: max(local.schemaVersion, remote.schemaVersion),
+            tasks: mergedTasks,
+            events: mergedEvents,
+            activeTaskId: mergedActiveTaskId,
+            labelOrder: mergedLabelOrder,
+            customLabels: nil,
+            updatedAt: mergedUpdatedAt,
+            deletedTasks: mergedDeletedTasks.isEmpty ? nil : mergedDeletedTasks,
+            deletedEvents: mergedDeletedEvents.isEmpty ? nil : mergedDeletedEvents
+        )
+    }
+
+    static func semanticallyEquivalent(_ a: TBPlannerData, _ b: TBPlannerData) -> Bool {
+        if a.activeTaskId != b.activeTaskId { return false }
+        if (a.deletedTasks ?? [:]) != (b.deletedTasks ?? [:]) { return false }
+        if (a.deletedEvents ?? [:]) != (b.deletedEvents ?? [:]) { return false }
+        let labelsA = normalizedLabelOrder(primary: a.labelOrder, legacyCustomLabels: a.customLabels, tasks: a.tasks)
+        let labelsB = normalizedLabelOrder(primary: b.labelOrder, legacyCustomLabels: b.customLabels, tasks: b.tasks)
+        if labelsA != labelsB { return false }
+        let tasksA = Dictionary(a.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, rhs in rhs })
+        let tasksB = Dictionary(b.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, rhs in rhs })
+        if tasksA != tasksB { return false }
+        let eventsA = Dictionary(a.events.map { ($0.id, $0) }, uniquingKeysWith: { _, rhs in rhs })
+        let eventsB = Dictionary(b.events.map { ($0.id, $0) }, uniquingKeysWith: { _, rhs in rhs })
+        return eventsA == eventsB
+    }
+}
+
+enum TBStorageConfig {
+    static let customDataDirDefaultsKey = "TBDataDirectoryPath"
+    static let deviceSyncIdDefaultsKey = "TBDeviceSyncId"
+
+    static func defaultDataDirectoryURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".tomatobar", isDirectory: true)
+    }
+
+    static func localSupportDirectoryURL() -> URL {
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport.appendingPathComponent("TomatoBar", isDirectory: true)
+        }
+        return fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/TomatoBar", isDirectory: true)
+    }
+
+    static func resolvedDataDirectoryURL(explicit: URL? = nil, defaults: UserDefaults = .standard) -> URL {
+        if let explicit = explicit {
+            return explicit.standardizedFileURL
+        }
+        if let envDir = ProcessInfo.processInfo.environment["TOMATOBAR_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envDir.isEmpty {
+            let expanded = (envDir as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        }
+        if let saved = defaults.string(forKey: customDataDirDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            let expanded = (saved as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        }
+        return defaultDataDirectoryURL().standardizedFileURL
+    }
+
+    static func isUsingCustomDataDirectory(defaults: UserDefaults = .standard) -> Bool {
+        guard let saved = defaults.string(forKey: customDataDirDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !saved.isEmpty else {
+            return false
+        }
+        let expanded = URL(fileURLWithPath: (saved as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        return expanded.path != defaultDataDirectoryURL().standardizedFileURL.path
+    }
+
+    static func sanitizeDeviceId(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        var out = ""
+        var prevDash = false
+        for scalar in lower.unicodeScalars {
+            let isAlnum = (scalar.value >= 97 && scalar.value <= 122) || (scalar.value >= 48 && scalar.value <= 57)
+            if isAlnum {
+                out.unicodeScalars.append(scalar)
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
+                out.append("-")
+                prevDash = true
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return trimmed.isEmpty ? "mac" : trimmed
+    }
+
+    static func resolvedDeviceId(explicit: String? = nil, defaults: UserDefaults = .standard) -> String {
+        if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return sanitizeDeviceId(explicit)
+        }
+        if let saved = defaults.string(forKey: deviceSyncIdDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return saved
+        }
+        let hostRaw = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let hostPrefix = String(sanitizeDeviceId(hostRaw).prefix(20)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let base = hostPrefix.isEmpty ? "mac" : hostPrefix
+        let suffix = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(6))
+        let generated = "\(base)-\(suffix)"
+        defaults.set(generated, forKey: deviceSyncIdDefaultsKey)
+        return generated
+    }
+
+    static func displayPath(for url: URL) -> String {
+        (url.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    static func isConflictCopy(filename: String, prefix: String, suffix: String) -> Bool {
+        guard filename.hasPrefix(prefix),
+              filename.hasSuffix(suffix),
+              filename != prefix + suffix else {
+            return false
+        }
+        return filename.localizedCaseInsensitiveContains("conflict") || filename.contains("冲突")
+    }
+
+    static func directoryContainsSyncData(_ dirURL: URL) -> Bool {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dirURL.path) else {
+            return false
+        }
+        for name in names {
+            if name == "planner.json" || name == "sessions.jsonl" {
+                return true
+            }
+            if name.hasPrefix("sessions_") && name.hasSuffix(".jsonl") {
+                return true
+            }
+            if isConflictCopy(filename: name, prefix: "planner", suffix: ".json") ||
+               isConflictCopy(filename: name, prefix: "sessions", suffix: ".jsonl") {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -277,6 +634,19 @@ enum TBDateUtil {
         return f
     }()
 
+    private static let isoMillisUTCFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }()
+
+    private static let isoPlainParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     private static func syncedCalendarUnlocked() -> Calendar {
         let tz = TimeZone.current
         if cachedCalendar.timeZone != tz {
@@ -325,6 +695,32 @@ enum TBDateUtil {
             isoFormatter.timeZone = tz
         }
         return isoFormatter.string(from: Date())
+    }
+
+    static func isoTimestampNow(now: Date = Date()) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return isoMillisUTCFormatter.string(from: now)
+    }
+
+    static func parseISODate(_ raw: String?) -> Date? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if let dt = isoMillisUTCFormatter.date(from: raw) {
+            return dt
+        }
+        return isoPlainParser.date(from: raw)
+    }
+
+    static func isNewer(_ candidate: String?, than reference: String?) -> Bool {
+        guard let candDate = parseISODate(candidate) else {
+            return false
+        }
+        guard let refDate = parseISODate(reference) else {
+            return true
+        }
+        return candDate > refDate
     }
 
     static func addingDays(_ dateStr: String, _ delta: Int) -> String {

@@ -162,7 +162,9 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showPopover(_: AnyObject?) {
         ensurePopoverLoaded()
         plannerStore.refreshTodayDate()
+        plannerStore.syncFromDiskIfNeeded()
         logger.recomputeStatsIfDayChanged()
+        logger.reloadSessionsIfChanged()
         timer.syncDisplayState()
         popoverNav.ensureValidActiveTab()
         updatePopoverSize(for: popoverNav.activeTab, async: false)
@@ -206,7 +208,9 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showPlannerWindow() {
         plannerStore.refreshTodayDate()
+        plannerStore.syncFromDiskIfNeeded()
         logger.recomputeStatsIfDayChanged()
+        logger.reloadSessionsIfChanged()
         timer.syncDisplayState()
         closePopover(nil)
         if plannerWindow == nil {
@@ -245,5 +249,48 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             showPlannerWindow()
         }
+    }
+
+    func chooseCustomDataDirectory() {
+        let prevBehavior = popover.behavior
+        popover.behavior = .applicationDefined
+        defer {
+            popover.behavior = prevBehavior
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "Choose TomatoBar Data Folder"
+        panel.prompt = "Use Folder"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = logger.dataDirectoryURL
+
+        if panel.runModal() == .OK, let url = panel.url {
+            applyDataDirectorySelection(url)
+        }
+    }
+
+    func applyDataDirectorySelection(_ url: URL?) {
+        let defaultURL = TBStorageConfig.defaultDataDirectoryURL().standardizedFileURL
+        let targetURL = (url ?? defaultURL).standardizedFileURL
+        let isDefault = (targetURL.path == defaultURL.path)
+
+        if isDefault {
+            UserDefaults.standard.removeObject(forKey: TBStorageConfig.customDataDirDefaultsKey)
+        } else {
+            UserDefaults.standard.set(targetURL.path, forKey: TBStorageConfig.customDataDirDefaultsKey)
+        }
+
+        guard targetURL.path != logger.dataDirectoryURL.standardizedFileURL.path
+                || targetURL.path != plannerStore.dataDirectoryURL.standardizedFileURL.path else {
+            return
+        }
+
+        let targetHasData = TBStorageConfig.directoryContainsSyncData(targetURL)
+        plannerStore.switchDataDirectory(to: targetURL, seedFromCurrentIfEmpty: !targetHasData)
+        logger.switchDataDirectory(to: targetURL, seedFromCurrentIfEmpty: !targetHasData)
     }
 }

@@ -356,7 +356,7 @@ struct TBPlannerEditorSheet: View {
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary.opacity(0.6))
                                 .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
+                                .padding(.vertical, 4)
                                 .allowsHitTesting(false)
                         }
                     }

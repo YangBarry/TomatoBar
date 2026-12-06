@@ -20,14 +20,14 @@ class TBLogEventTransition: TBLogEvent {
     private let fromState: String
     private let toState: String
 
-    init(fromContext ctx: TBStateMachine.Context) {
-        event = "\(ctx.event!)"
-        fromState = "\(ctx.fromState)"
-        toState = "\(ctx.toState)"
+    init(event: String, fromState: String, toState: String) {
+        self.event = event
+        self.fromState = fromState
+        self.toState = toState
     }
 }
 
-struct TBSessionRecord: Codable, Identifiable {
+struct TBSessionRecord: Codable, Identifiable, Equatable {
     let id: String
     let date: String              // YYYY-MM-DD (local timezone)
     let type: String              // "work" or "rest"
@@ -43,6 +43,7 @@ struct TBSessionRecord: Codable, Identifiable {
     var taskId: String?           // Optional linked TBTask id (backward compatible)
     var taskTitle: String?        // Snapshot of task title at session time
     var taskLabel: String?        // Snapshot of task label at session time
+    var updatedAt: String? = nil  // Optional ISO-8601 UTC timestamp for cross-device re-attribution
 
     var isAbortedWork: Bool {
         type == "work" && (endReason.hasPrefix("aborted_") || (endReason == "stopped" && !completedTarget))
@@ -64,6 +65,7 @@ struct TBSessionRecord: Codable, Identifiable {
         case taskId = "task_id"
         case taskTitle = "task_title"
         case taskLabel = "task_label"
+        case updatedAt = "updated_at"
     }
 }
 
@@ -133,12 +135,38 @@ private let csvHeaderV3 = "id,date,type,start_time,end_time,planned_seconds,actu
 internal let logger = TBLogger()
 
 class TBLogger: ObservableObject {
-    public let dataDirectoryURL: URL
-    public let sessionsJSONLURL: URL
-    public let sessionsCSVURL: URL
-    public let dailySummaryJSONURL: URL
-    public let eventsJSONLURL: URL
+    private struct FileSignature: Equatable {
+        let size: UInt64
+        let mtime: Date
+    }
 
+    @Published public private(set) var dataDirectoryURL: URL
+    public let deviceId: String
+    private let keepEventsInDataDirectory: Bool
+
+    public var sessionsJSONLURL: URL {
+        dataDirectoryURL.appendingPathComponent("sessions.jsonl")
+    }
+    public var deviceSessionsJSONLURL: URL {
+        dataDirectoryURL.appendingPathComponent("sessions_\(deviceId).jsonl")
+    }
+    public var sessionsCSVURL: URL {
+        dataDirectoryURL.appendingPathComponent("sessions.csv")
+    }
+    public var dailySummaryJSONURL: URL {
+        dataDirectoryURL.appendingPathComponent("daily_summary.json")
+    }
+    public var eventsJSONLURL: URL {
+        if keepEventsInDataDirectory {
+            return dataDirectoryURL.appendingPathComponent("events.jsonl")
+        }
+        return TBStorageConfig.localSupportDirectoryURL().appendingPathComponent("events.jsonl")
+    }
+    public var displayDataDirectoryPath: String {
+        TBStorageConfig.displayPath(for: dataDirectoryURL)
+    }
+
+    private static let ioQueueKey = DispatchSpecificKey<UInt8>()
     private let ioQueue = DispatchQueue(label: "com.tomatobar.logger.io", qos: .utility)
     private let encoder = JSONEncoder()
     private let prettyEncoder = JSONEncoder()
@@ -148,8 +176,14 @@ class TBLogger: ObservableObject {
     private let hmFormatter = DateFormatter()
     private var dayChangeObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
     private var lastStatsDate: String = ""
-    private var csvHeaderUpToDate: Bool = false
+
+    // Accessed strictly on ioQueue
+    private var loadedShardSignatures: [String: FileSignature] = [:]
+    private var dirWatchSource: DispatchSourceFileSystemObject?
+    private var dirWatchDebounceItem: DispatchWorkItem?
+    private var activeDirectoryGeneration: UInt64 = 0
 
     // Derived O(1) in-memory query caches
     private var workSessionsByDate: [String: [TBSessionRecord]] = [:]
@@ -167,7 +201,8 @@ class TBLogger: ObservableObject {
     @Published var todayRestSeconds: Int = 0
     @Published var recentDailySummaries: [TBDailySummary] = []
 
-    init(directoryURL: URL? = nil) {
+    init(directoryURL: URL? = nil, deviceId: String? = nil) {
+        ioQueue.setSpecific(key: Self.ioQueueKey, value: 1)
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
@@ -188,51 +223,173 @@ class TBLogger: ObservableObject {
         hmFormatter.dateFormat = "HH:mm"
         hmFormatter.timeZone = TimeZone.current
 
-        if let dir = directoryURL {
-            dataDirectoryURL = dir
-        } else if let envDir = ProcessInfo.processInfo.environment["TOMATOBAR_DATA_DIR"], !envDir.isEmpty {
-            dataDirectoryURL = URL(fileURLWithPath: envDir, isDirectory: true)
-        } else {
-            let homeDir = FileManager.default.homeDirectoryForCurrentUser
-            dataDirectoryURL = homeDir.appendingPathComponent(".tomatobar", isDirectory: true)
-        }
-        sessionsJSONLURL = dataDirectoryURL.appendingPathComponent("sessions.jsonl")
-        sessionsCSVURL = dataDirectoryURL.appendingPathComponent("sessions.csv")
-        dailySummaryJSONURL = dataDirectoryURL.appendingPathComponent("daily_summary.json")
-        eventsJSONLURL = dataDirectoryURL.appendingPathComponent("events.jsonl")
+        let envDir = ProcessInfo.processInfo.environment["TOMATOBAR_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        keepEventsInDataDirectory = (directoryURL != nil) || (envDir != nil && !envDir!.isEmpty)
+        dataDirectoryURL = TBStorageConfig.resolvedDataDirectoryURL(explicit: directoryURL)
+        self.deviceId = TBStorageConfig.resolvedDeviceId(explicit: deviceId)
 
-        ensureDataDirectoryAndFiles()
+        ensureDataDirectoryExists()
         loadExistingSessions()
         trimEventsLogIfNeededAsync()
+        startDirectoryWatcher()
 
         dayChangeObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.recomputeStats()
+            self?.recomputeStats(persistDerivedFiles: false)
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.recomputeStatsIfDayChanged()
+            guard let self = self else { return }
+            self.recomputeStatsIfDayChanged()
+            self.reloadSessionsIfChanged()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.reloadSessionsIfChanged()
+            }
+        }
+        becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reloadSessionsIfChanged()
         }
     }
 
     deinit {
         flush()
+        stopDirectoryWatcherSync()
         if let obs = dayChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        if let obs = becomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func onIOQueueSync<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: Self.ioQueueKey) != nil {
+            return work()
+        }
+        return ioQueue.sync(execute: work)
     }
 
     func flush() {
-        ioQueue.sync {}
+        onIOQueueSync {}
+    }
+
+    private static func fileSignature(for url: URL) -> FileSignature? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? UInt64,
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return FileSignature(size: size, mtime: mtime)
+    }
+
+    private static func sessionShardURLs(in dirURL: URL) -> [URL] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dirURL.path) else {
+            return []
+        }
+        let matching = names.filter { name in
+            if name == "sessions.jsonl" { return true }
+            if name.hasPrefix("sessions_") && name.hasSuffix(".jsonl") { return true }
+            return TBStorageConfig.isConflictCopy(filename: name, prefix: "sessions", suffix: ".jsonl")
+        }
+        let sorted = matching.sorted { a, b in
+            if a == "sessions.jsonl" { return true }
+            if b == "sessions.jsonl" { return false }
+            return a < b
+        }
+        return sorted.map { dirURL.appendingPathComponent($0) }
+    }
+
+    private static func shardSignatures(for urls: [URL]) -> [String: FileSignature] {
+        var result: [String: FileSignature] = [:]
+        for url in urls {
+            if let sig = fileSignature(for: url) {
+                result[url.lastPathComponent] = sig
+            }
+        }
+        return result
+    }
+
+    private static func loadMergedSessions(from urls: [URL]) -> [TBSessionRecord] {
+        let decoder = JSONDecoder()
+        var byId: [String: TBSessionRecord] = [:]
+        for url in urls {
+            guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for line in content.split(separator: "\n") {
+                guard let data = line.data(using: .utf8),
+                      let record = try? decoder.decode(TBSessionRecord.self, from: data) else {
+                    continue
+                }
+                if let existing = byId[record.id] {
+                    if !TBDateUtil.isNewer(existing.updatedAt, than: record.updatedAt) {
+                        byId[record.id] = record
+                    }
+                } else {
+                    byId[record.id] = record
+                }
+            }
+        }
+        return byId.values.sorted { a, b in
+            if a.startTime != b.startTime { return a.startTime < b.startTime }
+            return a.id < b.id
+        }
+    }
+
+    private func startDirectoryWatcher() {
+        let dirURL = dataDirectoryURL
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.teardownDirectoryWatcherUnlocked()
+            Self.ensureDirExists(dirURL)
+            let fd = open(dirURL.path, O_EVTONLY)
+            guard fd >= 0 else { return }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .extend, .attrib],
+                queue: self.ioQueue
+            )
+            source.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                self.dirWatchDebounceItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.reloadSessionsIfChanged()
+                }
+                self.dirWatchDebounceItem = work
+                self.ioQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+            }
+            source.setCancelHandler {
+                close(fd)
+            }
+            self.dirWatchSource = source
+            source.resume()
+        }
+    }
+
+    private func teardownDirectoryWatcherUnlocked() {
+        dirWatchDebounceItem?.cancel()
+        dirWatchDebounceItem = nil
+        if let source = dirWatchSource {
+            dirWatchSource = nil
+            source.cancel()
+        }
+    }
+
+    private func stopDirectoryWatcherSync() {
+        onIOQueueSync {
+            teardownDirectoryWatcherUnlocked()
+        }
     }
 
     private func trimEventsLogIfNeededAsync() {
@@ -256,24 +413,12 @@ class TBLogger: ObservableObject {
     func recomputeStatsIfDayChanged() {
         let current = todayDateString()
         if current != lastStatsDate {
-            recomputeStats()
+            recomputeStats(persistDerivedFiles: false)
         }
     }
 
-    private func ensureDataDirectoryAndFiles() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: dataDirectoryURL.path) {
-            try? fm.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
-        }
-        if !fm.fileExists(atPath: sessionsJSONLURL.path) {
-            fm.createFile(atPath: sessionsJSONLURL.path, contents: nil)
-        }
-        if !fm.fileExists(atPath: eventsJSONLURL.path) {
-            fm.createFile(atPath: eventsJSONLURL.path, contents: nil)
-        }
-        if !fm.fileExists(atPath: sessionsCSVURL.path) {
-            try? csvHeaderV3.write(to: sessionsCSVURL, atomically: true, encoding: .utf8)
-        }
+    private func ensureDataDirectoryExists() {
+        Self.ensureDirExists(dataDirectoryURL)
     }
 
     func todayDateString(for date: Date = Date()) -> String {
@@ -301,45 +446,6 @@ class TBLogger: ObservableObject {
         return "\(record.id),\(record.date),\(record.type),\(record.startTime),\(record.endTime),\(record.plannedSeconds),\(record.actualSeconds),\(record.overtimeSeconds),\(String(format: "%.2f", record.actualMinutes)),\(record.completedTarget),\(record.audioMode),\(record.endReason),\(tid),\(ttitle),\(tlabel)\n"
     }
 
-    private func csvNeedsHeaderUpgrade() -> Bool {
-        if csvHeaderUpToDate {
-            return false
-        }
-        guard let handle = try? FileHandle(forReadingFrom: sessionsCSVURL) else {
-            return true
-        }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 256),
-              let prefix = String(data: data, encoding: .utf8),
-              let firstLine = prefix.split(separator: "\n", maxSplits: 1).first else {
-            return true
-        }
-        let ok = firstLine.contains("task_label")
-        if ok {
-            csvHeaderUpToDate = true
-        }
-        return !ok
-    }
-
-    private func rewriteAllSessionsJSONL(_ records: [TBSessionRecord]) {
-        let dirURL = dataDirectoryURL
-        let fileURL = sessionsJSONLURL
-        ioQueue.async {
-            Self.ensureDirExists(dirURL)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.sortedKeys]
-            enc.dateEncodingStrategy = .iso8601
-            var output = Data()
-            for rec in records {
-                if let data = try? enc.encode(rec) {
-                    output.append(data)
-                    output.append(lineEnd)
-                }
-            }
-            try? output.write(to: fileURL, options: .atomic)
-        }
-    }
-
     private func rewriteAllSessionsCSV(_ records: [TBSessionRecord]) {
         let dirURL = dataDirectoryURL
         let fileURL = sessionsCSVURL
@@ -347,7 +453,6 @@ class TBLogger: ObservableObject {
         for rec in records {
             csv.append(csvLine(for: rec))
         }
-        csvHeaderUpToDate = true
         ioQueue.async {
             Self.ensureDirExists(dirURL)
             try? csv.write(to: fileURL, atomically: true, encoding: .utf8)
@@ -361,9 +466,24 @@ class TBLogger: ObservableObject {
         }
     }
 
+    private static func writeShardRecords(_ records: [TBSessionRecord], to shardURL: URL, in dirURL: URL) {
+        ensureDirExists(dirURL)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        var output = Data()
+        for rec in records {
+            if let data = try? enc.encode(rec) {
+                output.append(data)
+                output.append(lineEnd)
+            }
+        }
+        try? output.write(to: shardURL, options: .atomic)
+    }
+
     func append(event: TBLogEvent) {
-        let dirURL = dataDirectoryURL
         let fileURL = eventsJSONLURL
+        let parentDirURL = fileURL.deletingLastPathComponent()
         let jsonData: Data
         do {
             jsonData = try encoder.encode(event)
@@ -372,7 +492,7 @@ class TBLogger: ObservableObject {
             return
         }
         ioQueue.async {
-            Self.ensureDirExists(dirURL)
+            Self.ensureDirExists(parentDirURL)
             let fm = FileManager.default
             if !fm.fileExists(atPath: fileURL.path) {
                 fm.createFile(atPath: fileURL.path, contents: nil)
@@ -422,52 +542,44 @@ class TBLogger: ObservableObject {
             endReason: endReason,
             taskId: type == "work" ? taskId : nil,
             taskTitle: type == "work" ? taskTitle : nil,
-            taskLabel: type == "work" ? taskLabel : nil
+            taskLabel: type == "work" ? taskLabel : nil,
+            updatedAt: TBDateUtil.isoTimestampNow()
         )
 
-        ensureDataDirectoryAndFiles()
+        ensureDataDirectoryExists()
 
         let applyAndPersist = {
             self.allSessions.append(record)
+            self.allSessions.sort { a, b in
+                if a.startTime != b.startTime { return a.startTime < b.startTime }
+                return a.id < b.id
+            }
 
             let jsonData = try? self.encoder.encode(record)
-            let needsUpgrade = self.csvNeedsHeaderUpgrade()
-            let csvRowData = needsUpgrade ? nil : self.csvLine(for: record).data(using: .utf8)
-            let allSnapshot = needsUpgrade ? self.allSessions : nil
             let dirURL = self.dataDirectoryURL
-            let jsonlURL = self.sessionsJSONLURL
-            let csvURL = self.sessionsCSVURL
-
-            if needsUpgrade, let snapshot = allSnapshot {
-                self.rewriteAllSessionsCSV(snapshot)
-            }
+            let shardURL = self.deviceSessionsJSONLURL
+            let shardName = shardURL.lastPathComponent
 
             self.ioQueue.async {
                 Self.ensureDirExists(dirURL)
                 let fm = FileManager.default
                 if let jsonData = jsonData {
-                    if !fm.fileExists(atPath: jsonlURL.path) {
-                        fm.createFile(atPath: jsonlURL.path, contents: nil)
+                    if !fm.fileExists(atPath: shardURL.path) {
+                        fm.createFile(atPath: shardURL.path, contents: nil)
                     }
-                    if let handle = try? FileHandle(forWritingTo: jsonlURL) {
+                    if let handle = try? FileHandle(forWritingTo: shardURL) {
                         defer { try? handle.close() }
                         _ = try? handle.seekToEnd()
                         try? handle.write(contentsOf: jsonData + lineEnd)
                     }
-                }
-                if let csvRowData = csvRowData {
-                    if !fm.fileExists(atPath: csvURL.path) {
-                        try? csvHeaderV3.write(to: csvURL, atomically: true, encoding: .utf8)
-                    }
-                    if let handle = try? FileHandle(forWritingTo: csvURL) {
-                        defer { try? handle.close() }
-                        _ = try? handle.seekToEnd()
-                        try? handle.write(contentsOf: csvRowData)
+                    if let sig = Self.fileSignature(for: shardURL) {
+                        self.loadedShardSignatures[shardName] = sig
                     }
                 }
             }
 
-            self.recomputeStats()
+            self.rewriteAllSessionsCSV(self.allSessions)
+            self.recomputeStats(persistDerivedFiles: true)
         }
 
         if Thread.isMainThread {
@@ -483,9 +595,35 @@ class TBLogger: ObservableObject {
             self.allSessions[idx].taskId = taskId
             self.allSessions[idx].taskTitle = taskTitle
             self.allSessions[idx].taskLabel = taskLabel
-            self.rewriteAllSessionsJSONL(self.allSessions)
+            self.allSessions[idx].updatedAt = TBDateUtil.isoTimestampNow()
+            let updatedRecord = self.allSessions[idx]
+
+            let dirURL = self.dataDirectoryURL
+            let shardURL = self.deviceSessionsJSONLURL
+            let shardName = shardURL.lastPathComponent
+            self.ioQueue.async {
+                Self.ensureDirExists(dirURL)
+                // Compact only this device's own shard (never mutate another device's shard or legacy sessions.jsonl)
+                var shardRecords: [TBSessionRecord] = []
+                if let content = try? String(contentsOf: shardURL, encoding: .utf8) {
+                    let decoder = JSONDecoder()
+                    for line in content.split(separator: "\n") {
+                        if let data = line.data(using: .utf8),
+                           let rec = try? decoder.decode(TBSessionRecord.self, from: data),
+                           rec.id != updatedRecord.id {
+                            shardRecords.append(rec)
+                        }
+                    }
+                }
+                shardRecords.append(updatedRecord)
+                Self.writeShardRecords(shardRecords, to: shardURL, in: dirURL)
+                if let sig = Self.fileSignature(for: shardURL) {
+                    self.loadedShardSignatures[shardName] = sig
+                }
+            }
+
             self.rewriteAllSessionsCSV(self.allSessions)
-            self.recomputeStats()
+            self.recomputeStats(persistDerivedFiles: true)
         }
         if Thread.isMainThread {
             apply()
@@ -495,22 +633,92 @@ class TBLogger: ObservableObject {
     }
 
     func loadExistingSessions() {
-        guard let content = try? String(contentsOf: sessionsJSONLURL, encoding: .utf8) else {
-            return
-        }
-        let decoder = JSONDecoder()
-        var loaded: [TBSessionRecord] = []
-        for line in content.split(separator: "\n") {
-            if let data = line.data(using: .utf8),
-               let record = try? decoder.decode(TBSessionRecord.self, from: data) {
-                loaded.append(record)
-            }
+        let dirURL = dataDirectoryURL
+        let shardURLs = Self.sessionShardURLs(in: dirURL)
+        let sigs = Self.shardSignatures(for: shardURLs)
+        let loaded = Self.loadMergedSessions(from: shardURLs)
+        ioQueue.sync {
+            self.loadedShardSignatures = sigs
         }
         allSessions = loaded
-        recomputeStats()
+        recomputeStats(persistDerivedFiles: false)
     }
 
-    func recomputeStats() {
+    func reloadSessionsIfChanged(completion: (() -> Void)? = nil) {
+        let dirURL = dataDirectoryURL
+        ioQueue.async { [weak self] in
+            guard let self = self else {
+                if let completion = completion {
+                    DispatchQueue.main.async(execute: completion)
+                }
+                return
+            }
+            let gen = self.activeDirectoryGeneration
+            let shardURLs = Self.sessionShardURLs(in: dirURL)
+            let currentSigs = Self.shardSignatures(for: shardURLs)
+            if currentSigs == self.loadedShardSignatures {
+                if let completion = completion {
+                    DispatchQueue.main.async(execute: completion)
+                }
+                return
+            }
+
+            let loaded = Self.loadMergedSessions(from: shardURLs)
+            self.loadedShardSignatures = currentSigs
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else {
+                    completion?()
+                    return
+                }
+                if self.activeDirectoryGeneration == gen && self.allSessions != loaded {
+                    self.allSessions = loaded
+                    self.recomputeStats(persistDerivedFiles: false)
+                }
+                completion?()
+            }
+        }
+    }
+
+    func switchDataDirectory(to newURL: URL, seedFromCurrentIfEmpty: Bool) {
+        let standardized = newURL.standardizedFileURL
+        flush()
+        stopDirectoryWatcherSync()
+
+        ioQueue.sync {
+            self.activeDirectoryGeneration &+= 1
+            self.loadedShardSignatures = [:]
+        }
+
+        dataDirectoryURL = standardized
+        Self.ensureDirExists(standardized)
+
+        if seedFromCurrentIfEmpty {
+            if !allSessions.isEmpty {
+                let snapshot = allSessions
+                let shardURL = deviceSessionsJSONLURL
+                let shardName = shardURL.lastPathComponent
+                ioQueue.sync {
+                    Self.writeShardRecords(snapshot, to: shardURL, in: standardized)
+                    if let sig = Self.fileSignature(for: shardURL) {
+                        self.loadedShardSignatures[shardName] = sig
+                    }
+                }
+                rewriteAllSessionsCSV(snapshot)
+                recomputeStats(persistDerivedFiles: true)
+                flush()
+            } else {
+                loadExistingSessions()
+            }
+        } else {
+            allSessions = []
+            loadExistingSessions()
+        }
+
+        startDirectoryWatcher()
+    }
+
+    func recomputeStats(persistDerivedFiles: Bool = false) {
         let today = todayDateString()
         lastStatsDate = today
         var todayWork = 0
@@ -654,14 +862,16 @@ class TBLogger: ObservableObject {
         let sortedSummaries = byDate.values.sorted { $0.date > $1.date }
         recentDailySummaries = Array(sortedSummaries.prefix(7))
 
-        let summaryURL = dailySummaryJSONURL
-        let dirURL = dataDirectoryURL
-        ioQueue.async {
-            Self.ensureDirExists(dirURL)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let summaryData = try? enc.encode(sortedSummaries) {
-                try? summaryData.write(to: summaryURL, options: .atomic)
+        if persistDerivedFiles {
+            let summaryURL = dailySummaryJSONURL
+            let dirURL = dataDirectoryURL
+            ioQueue.async {
+                Self.ensureDirExists(dirURL)
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let summaryData = try? enc.encode(sortedSummaries) {
+                    try? summaryData.write(to: summaryURL, options: .atomic)
+                }
             }
         }
     }
@@ -777,13 +987,13 @@ class TBLogger: ObservableObject {
     }
 
     func revealDataFolderInFinder() {
-        ensureDataDirectoryAndFiles()
-        NSWorkspace.shared.selectFile(sessionsJSONLURL.path, inFileViewerRootedAtPath: dataDirectoryURL.path)
+        ensureDataDirectoryExists()
+        NSWorkspace.shared.open(dataDirectoryURL)
     }
 
     func copyDataPathToClipboard() {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(sessionsJSONLURL.path, forType: .string)
+        pasteboard.setString(dataDirectoryURL.path, forType: .string)
     }
 }

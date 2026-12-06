@@ -73,7 +73,11 @@ class TBTimer: ObservableObject {
         stateMachine.addAnyHandler(.rest => .any, order: 1, handler: onRestEnd)
         stateMachine.addAnyHandler(.any => .idle, handler: onIdleStart)
         stateMachine.addAnyHandler(.any => .any, handler: { ctx in
-            logger.append(event: TBLogEventTransition(fromContext: ctx))
+            logger.append(event: TBLogEventTransition(
+                event: "\(ctx.event!)",
+                fromState: "\(ctx.fromState)",
+                toState: "\(ctx.toState)"
+            ))
         })
 
         stateMachine.addErrorHandler { ctx in

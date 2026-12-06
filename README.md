@@ -39,12 +39,13 @@ A three-pane native macOS window (`min 980×600`) designed for daily execution a
 - **Lofi Radio**: Supports either **Apple Music** (plays and pauses your Lofi Girl playlist via AppleScript) or **Offline** local tracks stored in `~/.tomatobar/lofi/`.
 - Starts and stops automatically with focus sessions (or set to **Off**).
 
-### 5. Plain-Text Local Persistence (`~/.tomatobar/`)
-All planner data and focus logs are stored locally as human- and AI-readable plain-text files using background coalesced atomic writes (flushed cleanly on quit):
-- `planner.json`: Tasks (title, scheduled dates, deadline, label, link, note, completion status), custom label order, and multi-day events.
-- `sessions.jsonl` & `sessions.csv`: Completed and aborted focus/rest sessions with task attribution (preserved permanently).
-- `daily_summary.json`: Daily aggregated totals and per-task breakdowns (preserved permanently).
-- `events.jsonl`: Raw timer state machine transition log (automatically trimmed at startup when over 512 KB to keep disk usage bounded).
+### 5. Plain-Text Local Persistence & Multi-Device Sync (`~/.tomatobar/` or Custom Folder)
+All planner data and focus logs are stored as human- and AI-readable plain-text files using background coalesced atomic writes (flushed cleanly on quit), and can be pointed to any synced folder (such as Nutstore / iCloud Drive) under **Settings › General › Data Folder**:
+- `planner.json`: Tasks (title, scheduled dates, deadline, label, link, note, completion status, `updated_at`), custom label order, multi-day events, and deletion tombstones supporting automatic task-level Last-Write-Wins merge across devices (including automatic Nutstore conflict copy recovery).
+- `sessions_<device>.jsonl` (plus legacy `sessions.jsonl`) & `sessions.csv`: Per-device single-writer focus/rest session shards merged by `UUID` and `updated_at` on read, eliminating cross-device log append conflicts (preserved permanently).
+- `daily_summary.json`: Daily aggregated totals and per-task breakdowns (updated only on local session writes so idle devices never overwrite synced files on wake or midnight rollover).
+- Directory watching (`DispatchSource`) plus wake, focus, and popover-open checks automatically hot-reload external sync updates without restarting the app.
+- `events.jsonl`: Local-only raw timer state machine transition log stored under `~/Library/Application Support/TomatoBar/` (automatically trimmed at startup when over 512 KB) to avoid unnecessary cloud sync churn.
 
 Set the `TOMATOBAR_DATA_DIR` environment variable to point TomatoBar to an isolated directory when testing.
 
