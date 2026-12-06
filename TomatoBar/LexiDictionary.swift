@@ -85,6 +85,20 @@ private func tbIsPinyinChar(_ c: Character) -> Bool {
     return "'’·…/".contains(c)
 }
 
+private extension NSRegularExpression {
+    func replacing(in text: String, with template: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+}
+
+private let tbRegexMultiSpace = try! NSRegularExpression(pattern: " +")
+private let tbRegexSpaceBeforeClose = try! NSRegularExpression(pattern: " +([,;:)）】」])")
+private let tbRegexSpaceBeforeTriangle = try! NSRegularExpression(pattern: " *▸")
+private let tbRegexCJKToLatin = try! NSRegularExpression(pattern: "([\\x{3400}-\\x{9fff}])([A-Za-z])")
+private let tbRegexLatinToCJK = try! NSRegularExpression(pattern: "([A-Za-z])([\\x{3400}-\\x{9fff}])")
+private let tbRegexSectionBreak = try! NSRegularExpression(pattern: " ([A-H])\\. (?=[a-z«‹])")
+
 /// Removes pinyin romanisation from a dictionary body string.
 func tbStripPinyin(_ input: String) -> String {
     let chars = Array(input)
@@ -137,9 +151,9 @@ func tbStripPinyin(_ input: String) -> String {
         out.append(chars[idx])
     }
 
-    out = out.replacingOccurrences(of: " +", with: " ", options: .regularExpression)
-    out = out.replacingOccurrences(of: " +([,;:)）】」])", with: "$1", options: .regularExpression)
-    out = out.replacingOccurrences(of: " *▸", with: "▸", options: .regularExpression)
+    out = tbRegexMultiSpace.replacing(in: out, with: " ")
+    out = tbRegexSpaceBeforeClose.replacing(in: out, with: "$1")
+    out = tbRegexSpaceBeforeTriangle.replacing(in: out, with: "▸")
     return out.trimmingCharacters(in: .whitespaces)
 }
 
@@ -218,11 +232,11 @@ struct TBDictEntry {
         var s = input
 
         // Separate jammed CJK/Latin boundaries produced by flattening.
-        s = s.replacingOccurrences(of: "([\\x{3400}-\\x{9fff}])([A-Za-z])", with: "$1 $2", options: .regularExpression)
-        s = s.replacingOccurrences(of: "([A-Za-z])([\\x{3400}-\\x{9fff}])", with: "$1 $2", options: .regularExpression)
+        s = tbRegexCJKToLatin.replacing(in: s, with: "$1 $2")
+        s = tbRegexLatinToCJK.replacing(in: s, with: "$1 $2")
 
         s = s.replacingOccurrences(of: "PHRASAL VERBS", with: "\nPHRASAL VERBS\n")
-        s = s.replacingOccurrences(of: " ([A-H])\\. (?=[a-z«‹])", with: "\n$1. ", options: .regularExpression)
+        s = tbRegexSectionBreak.replacing(in: s, with: "\n$1. ")
         for marker in tbCircledNumbers {
             s = s.replacingOccurrences(of: String(marker), with: "\n" + String(marker))
         }

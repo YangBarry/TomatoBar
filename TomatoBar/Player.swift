@@ -225,12 +225,15 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     // Apple Music Official Lofi Girl Playlist URL
     public let appleMusicPlaylistURL = URL(string: "music://music.apple.com/us/playlist/lofi-girl-beats-to-relax-study-to/pl.bf7a3cbca49644d8a33f09c1285aef5c")!
     private let appleScriptQueue = DispatchQueue(label: "com.tomatobar.applescript", qos: .userInitiated)
+    private var pendingAppleMusicVolumeWork: DispatchWorkItem?
+    private var lastSentAppleMusicVolume: Int = -1
 
     // Offline Lofi playlist player
     public let lofiDirectoryURL: URL
     private var offlineLofiFiles: [URL] = []
     private var currentLofiTrackIndex: Int = 0
     private var offlineLofiPlayer: AVAudioPlayer?
+    private var savedOfflineLofiTime: TimeInterval = 0
 
     // CoreAudio output device monitoring for headphone auto-pause / auto-resume
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
@@ -282,7 +285,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     @AppStorage("customBrownNoisePath") var customBrownNoisePath: String = "" {
         didSet {
-            prepareCustomBrownNoisePlayer()
+            customFilePlayer?.stop()
+            customFilePlayer = nil
             if isBackgroundAudioActive && audioMode == .brownNoise {
                 startBrownNoise()
             }
@@ -301,7 +305,14 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
     @AppStorage("tickingVolume") var tickingVolume: Double = 0.0 {
         didSet {
-            setVolume(tickingSound, tickingVolume)
+            if tickingVolume <= 0 {
+                tickingSound?.stop()
+                tickingSound = nil
+            } else if let tickingSound = tickingSound {
+                setVolume(tickingSound, tickingVolume)
+            } else if isBackgroundAudioActive {
+                ensureTickingPlayer()?.play()
+            }
         }
     }
 
@@ -314,8 +325,19 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         customFilePlayer?.setVolume(Float(musicVolume), fadeDuration: 0.1)
         offlineLofiPlayer?.setVolume(Float(musicVolume), fadeDuration: 0.1)
         if isBackgroundAudioActive && audioMode == .lofiRadio && lofiSource == .appleMusic {
-            let volInt = max(0, min(100, Int((musicVolume / 1.0 * 100.0).rounded())))
-            runMusicAppleScript("tell application \"Music\" to set sound volume to \(volInt)")
+            let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
+            guard volInt != lastSentAppleMusicVolume else { return }
+            pendingAppleMusicVolumeWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      self.isBackgroundAudioActive,
+                      self.audioMode == .lofiRadio,
+                      self.lofiSource == .appleMusic else { return }
+                self.lastSentAppleMusicVolume = volInt
+                self.runMusicAppleScript("tell application \"Music\" to set sound volume to \(volInt)")
+            }
+            pendingAppleMusicVolumeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
         }
     }
 
@@ -324,37 +346,62 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         lofiDirectoryURL = homeDir.appendingPathComponent(".tomatobar/lofi", isDirectory: true)
         super.init()
 
-        windupSound = Self.loadAudioPlayer(name: "windup")
-        dingSound = Self.loadAudioPlayer(name: "ding")
-        tickingSound = Self.loadAudioPlayer(name: "ticking")
-
-        windupSound?.prepareToPlay()
-        dingSound?.prepareToPlay()
-        tickingSound?.numberOfLoops = -1
-        tickingSound?.prepareToPlay()
-
-        setVolume(windupSound, windupVolume)
-        setVolume(dingSound, dingVolume)
-        setVolume(tickingSound, tickingVolume)
-
-        prepareCustomBrownNoisePlayer()
         reloadOfflineLofiPlaylist()
         setupAudioOutputMonitoring()
     }
 
     deinit {
+        pendingAppleMusicVolumeWork?.cancel()
         teardownAudioOutputMonitoring()
     }
 
     private static func loadAudioPlayer(name: String) -> AVAudioPlayer? {
-        let wav = AVFileType.wav.rawValue
         if let asset = NSDataAsset(name: name) {
-            return try? AVAudioPlayer(data: asset.data, fileTypeHint: wav)
+            if let player = try? AVAudioPlayer(data: asset.data, fileTypeHint: AVFileType.caf.rawValue) {
+                return player
+            }
+            if let player = try? AVAudioPlayer(data: asset.data, fileTypeHint: AVFileType.wav.rawValue) {
+                return player
+            }
+            if let player = try? AVAudioPlayer(data: asset.data) {
+                return player
+            }
+        }
+        if let url = Bundle.main.url(forResource: name, withExtension: "caf") {
+            return try? AVAudioPlayer(contentsOf: url)
         }
         if let url = Bundle.main.url(forResource: name, withExtension: "wav") {
             return try? AVAudioPlayer(contentsOf: url)
         }
         return nil
+    }
+
+    private func ensureWindupPlayer() -> AVAudioPlayer? {
+        if let existing = windupSound { return existing }
+        guard let player = Self.loadAudioPlayer(name: "windup") else { return nil }
+        player.prepareToPlay()
+        setVolume(player, windupVolume)
+        windupSound = player
+        return player
+    }
+
+    private func ensureDingPlayer() -> AVAudioPlayer? {
+        if let existing = dingSound { return existing }
+        guard let player = Self.loadAudioPlayer(name: "ding") else { return nil }
+        player.prepareToPlay()
+        setVolume(player, dingVolume)
+        dingSound = player
+        return player
+    }
+
+    private func ensureTickingPlayer() -> AVAudioPlayer? {
+        if let existing = tickingSound { return existing }
+        guard let player = Self.loadAudioPlayer(name: "ticking") else { return nil }
+        player.numberOfLoops = -1
+        player.prepareToPlay()
+        setVolume(player, tickingVolume)
+        tickingSound = player
+        return player
     }
 
     func reloadOfflineLofiPlaylist() {
@@ -402,12 +449,16 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func startBrownNoise() {
+        if !customBrownNoisePath.isEmpty && customFilePlayer == nil {
+            prepareCustomBrownNoisePlayer()
+        }
         if let customPlayer = customFilePlayer {
             academicBrownSynth.stop()
             customPlayer.setVolume(Float(musicVolume), fadeDuration: 0.2)
             customPlayer.play()
         } else {
             customFilePlayer?.stop()
+            customFilePlayer = nil
             academicBrownSynth.start(volume: musicVolume)
         }
     }
@@ -415,29 +466,31 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func stopBrownNoise() {
         academicBrownSynth.stop()
         customFilePlayer?.stop()
+        customFilePlayer = nil
     }
 
     func playWindup() {
         if windupVolume > 0 {
-            windupSound?.play()
+            ensureWindupPlayer()?.play()
         }
     }
 
     func playDing() {
         if dingVolume > 0 {
-            dingSound?.play()
+            ensureDingPlayer()?.play()
         }
     }
 
     func startTicking() {
         if tickingVolume > 0 {
-            tickingSound?.play()
+            ensureTickingPlayer()?.play()
         }
         startBackgroundAudio()
     }
 
     func stopTicking() {
         tickingSound?.stop()
+        tickingSound = nil
         stopBackgroundAudio()
     }
 
@@ -729,7 +782,10 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func startAppleMusicLofi() {
+        pendingAppleMusicVolumeWork?.cancel()
+        pendingAppleMusicVolumeWork = nil
         let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
+        lastSentAppleMusicVolume = volInt
         let script = """
         tell application "Music"
             set sound volume to \(volInt)
@@ -809,6 +865,9 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func pauseAppleMusic() {
+        pendingAppleMusicVolumeWork?.cancel()
+        pendingAppleMusicVolumeWork = nil
+        lastSentAppleMusicVolume = -1
         runMusicAppleScript("""
         if application "Music" is running then
             tell application "Music"
@@ -858,6 +917,10 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             player.delegate = self
             player.numberOfLoops = offlineLofiFiles.count == 1 ? -1 : 0
             player.prepareToPlay()
+            if savedOfflineLofiTime > 0 && savedOfflineLofiTime < player.duration {
+                player.currentTime = savedOfflineLofiTime
+            }
+            savedOfflineLofiTime = 0
             player.setVolume(Float(musicVolume), fadeDuration: 0.2)
             offlineLofiPlayer = player
             if isBackgroundAudioActive && audioMode == .lofiRadio && lofiSource == .offline {
@@ -870,7 +933,11 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func pauseOfflineLofi() {
-        offlineLofiPlayer?.pause()
+        if let player = offlineLofiPlayer {
+            savedOfflineLofiTime = player.currentTime
+            player.stop()
+            offlineLofiPlayer = nil
+        }
     }
 
     func nextLofiTrack() {
@@ -880,6 +947,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         reloadOfflineLofiPlaylist()
         guard !offlineLofiFiles.isEmpty else { return }
+        savedOfflineLofiTime = 0
         offlineLofiPlayer?.stop()
         offlineLofiPlayer = nil
         currentLofiTrackIndex = (currentLofiTrackIndex + 1) % offlineLofiFiles.count

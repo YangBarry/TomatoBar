@@ -1,9 +1,9 @@
 {
   "data" : [
     {
-      "filename" : "windup.wav",
+      "filename" : "windup.caf",
       "idiom" : "universal",
-      "universal-type-identifier" : "com.microsoft.waveform-audio"
+      "universal-type-identifier" : "com.apple.coreaudio-format"
     }
   ],
   "info" : {

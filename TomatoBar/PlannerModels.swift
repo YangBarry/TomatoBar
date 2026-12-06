@@ -115,11 +115,36 @@ struct TBPlannerData: Codable {
 }
 
 enum TBLinkHelper {
+    private static let cacheLock = NSLock()
+    private static var urlCache: [String: URL?] = [:]
+
     static func openableURL(for raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("/"), FileManager.default.fileExists(atPath: trimmed) {
-            return URL(fileURLWithPath: trimmed)
+
+        cacheLock.lock()
+        if let cached = urlCache[trimmed] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let resolved = resolveOpenableURL(for: trimmed)
+
+        cacheLock.lock()
+        if urlCache.count > 256 {
+            urlCache.removeAll(keepingCapacity: true)
+        }
+        urlCache[trimmed] = resolved
+        cacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveOpenableURL(for trimmed: String) -> URL? {
+        if trimmed.hasPrefix("/") {
+            return FileManager.default.fileExists(atPath: trimmed)
+                ? URL(fileURLWithPath: trimmed)
+                : nil
         }
         guard let url = URL(string: trimmed),
               let scheme = url.scheme, !scheme.isEmpty else {
@@ -137,6 +162,15 @@ enum TBLinkHelper {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if let url = openableURL(for: trimmed) {
+            NSWorkspace.shared.open(url)
+            return true
+        }
+        // Re-check local file path once on explicit click in case the file was newly created
+        if trimmed.hasPrefix("/"), FileManager.default.fileExists(atPath: trimmed) {
+            let url = URL(fileURLWithPath: trimmed)
+            cacheLock.lock()
+            urlCache[trimmed] = url
+            cacheLock.unlock()
             NSWorkspace.shared.open(url)
             return true
         }
@@ -218,12 +252,14 @@ enum TBDateUtil {
     private static let shortMonthsEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     private static let fullMonthsEn = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
-    private static var localCalendar: Calendar {
+    private static var cachedCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone.current
         cal.firstWeekday = 1 // Sunday
         return cal
-    }
+    }()
+
+    private static var monthGridCache: [Int: [TBMonthCell]] = [:]
 
     private static let ymdFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -241,6 +277,30 @@ enum TBDateUtil {
         return f
     }()
 
+    private static func syncedCalendarUnlocked() -> Calendar {
+        let tz = TimeZone.current
+        if cachedCalendar.timeZone != tz {
+            cachedCalendar.timeZone = tz
+        }
+        return cachedCalendar
+    }
+
+    private static func stringUnlocked(from date: Date) -> String {
+        let tz = TimeZone.current
+        if ymdFormatter.timeZone != tz {
+            ymdFormatter.timeZone = tz
+        }
+        return ymdFormatter.string(from: date)
+    }
+
+    private static func dateUnlocked(from dateStr: String) -> Date? {
+        let tz = TimeZone.current
+        if ymdFormatter.timeZone != tz {
+            ymdFormatter.timeZone = tz
+        }
+        return ymdFormatter.date(from: dateStr)
+    }
+
     static func todayString(now: Date = Date()) -> String {
         string(from: now)
     }
@@ -248,37 +308,46 @@ enum TBDateUtil {
     static func string(from date: Date) -> String {
         lock.lock()
         defer { lock.unlock() }
-        ymdFormatter.timeZone = TimeZone.current
-        return ymdFormatter.string(from: date)
+        return stringUnlocked(from: date)
     }
 
     static func date(from dateStr: String) -> Date? {
         lock.lock()
         defer { lock.unlock() }
-        ymdFormatter.timeZone = TimeZone.current
-        return ymdFormatter.date(from: dateStr)
+        return dateUnlocked(from: dateStr)
     }
 
     static func isoNow() -> String {
         lock.lock()
         defer { lock.unlock() }
-        isoFormatter.timeZone = TimeZone.current
+        let tz = TimeZone.current
+        if isoFormatter.timeZone != tz {
+            isoFormatter.timeZone = tz
+        }
         return isoFormatter.string(from: Date())
     }
 
     static func addingDays(_ dateStr: String, _ delta: Int) -> String {
-        guard let base = date(from: dateStr),
-              let shifted = localCalendar.date(byAdding: .day, value: delta, to: base) else {
+        if delta == 0 { return dateStr }
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = syncedCalendarUnlocked()
+        guard let base = dateUnlocked(from: dateStr),
+              let shifted = cal.date(byAdding: .day, value: delta, to: base) else {
             return dateStr
         }
-        return string(from: shifted)
+        return stringUnlocked(from: shifted)
     }
 
     static func daysBetween(_ fromStr: String, _ toStr: String) -> Int {
-        guard let a = date(from: fromStr), let b = date(from: toStr) else { return 0 }
-        let startA = localCalendar.startOfDay(for: a)
-        let startB = localCalendar.startOfDay(for: b)
-        return localCalendar.dateComponents([.day], from: startA, to: startB).day ?? 0
+        if fromStr == toStr { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = syncedCalendarUnlocked()
+        guard let a = dateUnlocked(from: fromStr), let b = dateUnlocked(from: toStr) else { return 0 }
+        let startA = cal.startOfDay(for: a)
+        let startB = cal.startOfDay(for: b)
+        return cal.dateComponents([.day], from: startA, to: startB).day ?? 0
     }
 
     static func shortDisplay(_ dateStr: String) -> String {
@@ -290,8 +359,11 @@ enum TBDateUtil {
     }
 
     static func fullDisplay(_ dateStr: String) -> String {
-        guard let dt = date(from: dateStr) else { return dateStr }
-        let comps = localCalendar.dateComponents([.month, .day, .weekday], from: dt)
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = syncedCalendarUnlocked()
+        guard let dt = dateUnlocked(from: dateStr) else { return dateStr }
+        let comps = cal.dateComponents([.month, .day, .weekday], from: dt)
         let mIdx = max(0, min(11, (comps.month ?? 1) - 1))
         let d = comps.day ?? 1
         let wdIdx = max(0, min(6, (comps.weekday ?? 1) - 1))
@@ -303,7 +375,10 @@ enum TBDateUtil {
         if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]) {
             return (y, m)
         }
-        let comps = localCalendar.dateComponents([.year, .month], from: Date())
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = syncedCalendarUnlocked()
+        let comps = cal.dateComponents([.year, .month], from: Date())
         return (comps.year ?? 2026, comps.month ?? 1)
     }
 
@@ -318,41 +393,52 @@ enum TBDateUtil {
     }
 
     static func shiftMonth(year: Int, month: Int, delta: Int) -> (year: Int, month: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = syncedCalendarUnlocked()
         var comps = DateComponents()
         comps.year = year
         comps.month = month
         comps.day = 1
-        guard let first = localCalendar.date(from: comps),
-              let shifted = localCalendar.date(byAdding: .month, value: delta, to: first) else {
+        guard let first = cal.date(from: comps),
+              let shifted = cal.date(byAdding: .month, value: delta, to: first) else {
             return (year, month)
         }
-        let res = localCalendar.dateComponents([.year, .month], from: shifted)
+        let res = cal.dateComponents([.year, .month], from: shifted)
         return (res.year ?? year, res.month ?? month)
     }
 
     static func monthGridDays(year: Int, month: Int) -> [TBMonthCell] {
+        let key = year * 100 + month
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = monthGridCache[key] {
+            return cached
+        }
+
+        let cal = syncedCalendarUnlocked()
         var comps = DateComponents()
         comps.year = year
         comps.month = month
         comps.day = 1
-        guard let firstOfMonth = localCalendar.date(from: comps),
-              let range = localCalendar.range(of: .day, in: .month, for: firstOfMonth) else {
+        guard let firstOfMonth = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else {
             return []
         }
 
-        let firstWeekday = (localCalendar.component(.weekday, from: firstOfMonth) - 1) // 0=Sun..6=Sat
+        let firstWeekday = (cal.component(.weekday, from: firstOfMonth) - 1) // 0=Sun..6=Sat
         let daysInMonth = range.count
         let totalCells = (firstWeekday + daysInMonth > 35) ? 42 : 35
-        guard let gridStart = localCalendar.date(byAdding: .day, value: -firstWeekday, to: firstOfMonth) else {
+        guard let gridStart = cal.date(byAdding: .day, value: -firstWeekday, to: firstOfMonth) else {
             return []
         }
 
         var cells: [TBMonthCell] = []
         cells.reserveCapacity(totalCells)
         for offset in 0..<totalCells {
-            guard let dt = localCalendar.date(byAdding: .day, value: offset, to: gridStart) else { continue }
-            let c = localCalendar.dateComponents([.year, .month, .day, .weekday], from: dt)
-            let dStr = string(from: dt)
+            guard let dt = cal.date(byAdding: .day, value: offset, to: gridStart) else { continue }
+            let c = cal.dateComponents([.year, .month, .day, .weekday], from: dt)
+            let dStr = stringUnlocked(from: dt)
             cells.append(TBMonthCell(
                 dateStr: dStr,
                 dayNum: c.day ?? 1,
@@ -360,6 +446,10 @@ enum TBDateUtil {
                 weekday: max(0, min(6, (c.weekday ?? 1) - 1))
             ))
         }
+        if monthGridCache.count > 48 {
+            monthGridCache.removeAll(keepingCapacity: true)
+        }
+        monthGridCache[key] = cells
         return cells
     }
 }

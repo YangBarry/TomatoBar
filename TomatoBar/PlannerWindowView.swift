@@ -407,7 +407,7 @@ struct TBTaskReorderDropDelegate: DropDelegate {
 // MARK: - Main Planner Window View
 
 struct TBPlannerWindowView: View {
-    @ObservedObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log = logger
 
@@ -415,12 +415,8 @@ struct TBPlannerWindowView: View {
     @State private var displayMonth: Int
     @State private var selectedDate: String
     @State private var lastTodayDate: String
-    @State private var hoveredDate: String? = nil
-    @State private var hoveredTaskId: String? = nil
-    @State private var hoveredEventId: String? = nil
     @State private var activeModal: TBPlannerModalMode? = nil
     @State private var inlineEdit: TBInlineEditTarget? = nil
-    @State private var timerPillHovered: Bool = false
 
     init(timer: TBTimer, planner: TBPlannerStore) {
         self.timer = timer
@@ -431,16 +427,6 @@ struct TBPlannerWindowView: View {
         _displayMonth = State(initialValue: ym.month)
         _selectedDate = State(initialValue: today)
         _lastTodayDate = State(initialValue: today)
-    }
-
-    private var linkedHighlightDates: Set<String> {
-        guard let tid = hoveredTaskId, let task = planner.task(byId: tid) else { return [] }
-        var dates = Set(task.scheduledDates)
-        if let dl = task.deadline {
-            dates.insert(dl)
-        }
-        guard dates.count > 1 else { return [] }
-        return dates
     }
 
     var body: some View {
@@ -467,10 +453,7 @@ struct TBPlannerWindowView: View {
                     year: displayYear,
                     month: displayMonth,
                     selectedDate: selectedDate,
-                    hoveredDate: $hoveredDate,
-                    hoveredTaskId: $hoveredTaskId,
-                    hoveredEventId: $hoveredEventId,
-                    linkedHighlightDates: linkedHighlightDates,
+                    isModalOpen: activeModal != nil,
                     timer: timer,
                     planner: planner,
                     log: log,
@@ -534,9 +517,6 @@ struct TBPlannerWindowView: View {
 
     private func openModal(_ mode: TBPlannerModalMode) {
         inlineEdit = nil
-        hoveredDate = nil
-        hoveredTaskId = nil
-        hoveredEventId = nil
         activeModal = mode
     }
 
@@ -545,7 +525,11 @@ struct TBPlannerWindowView: View {
     private var toolbarView: some View {
         ZStack {
             HStack(spacing: 12) {
-                miniTimerControls
+                PlannerMiniTimerControlsView(
+                    timer: timer,
+                    ticker: timer.ticker,
+                    planner: planner
+                )
                 Spacer(minLength: 8)
                 Button {
                     openModal(.create(defaultDate: selectedDate))
@@ -605,6 +589,21 @@ struct TBPlannerWindowView: View {
         .background(Color(NSColor.controlBackgroundColor))
     }
 
+    private func selectAndRevealDate(_ dateStr: String) {
+        inlineEdit = nil
+        selectedDate = dateStr
+        let ym = TBDateUtil.yearMonth(of: dateStr)
+        displayYear = ym.year
+        displayMonth = ym.month
+    }
+}
+
+private struct PlannerMiniTimerControlsView: View {
+    @ObservedObject var timer: TBTimer
+    @ObservedObject var ticker: TBTimerTicker
+    @ObservedObject var planner: TBPlannerStore
+    @State private var timerPillHovered: Bool = false
+
     @ViewBuilder
     private var activeTaskMenuItems: some View {
         let today = planner.todayDateStr
@@ -642,7 +641,7 @@ struct TBPlannerWindowView: View {
         }
     }
 
-    private var miniTimerControls: some View {
+    var body: some View {
         let taskTitle = planner.activeTask?.title ?? "Free Focus"
         let dotColor: Color
         let labelText: String
@@ -650,11 +649,11 @@ struct TBPlannerWindowView: View {
         switch timer.currentState {
         case .work:
             dotColor = timer.isOvertime ? .orange : .red
-            labelText = timerPillHovered ? "Start Break" : "\(timer.timeLeftString) · \(taskTitle)"
+            labelText = timerPillHovered ? "Start Break" : "\(ticker.timeLeftString) · \(taskTitle)"
             helpText = "Click to start break (right-click to switch task)"
         case .rest:
             dotColor = .green
-            labelText = timerPillHovered ? "Start Focus" : "Break \(timer.timeLeftString)"
+            labelText = timerPillHovered ? "Start Focus" : "Break \(ticker.timeLeftString)"
             helpText = "Click to skip break and start focus (right-click to switch task)"
         case .idle:
             dotColor = planner.activeTask != nil ? .red : .secondary
@@ -735,14 +734,6 @@ struct TBPlannerWindowView: View {
             .fixedSize()
             .help("Switch active task")
         }
-    }
-
-    private func selectAndRevealDate(_ dateStr: String) {
-        inlineEdit = nil
-        selectedDate = dateStr
-        let ym = TBDateUtil.yearMonth(of: dateStr)
-        displayYear = ym.year
-        displayMonth = ym.month
     }
 }
 
@@ -1695,11 +1686,8 @@ private struct PlannerCalendarGridView: View {
     let year: Int
     let month: Int
     let selectedDate: String
-    @Binding var hoveredDate: String?
-    @Binding var hoveredTaskId: String?
-    @Binding var hoveredEventId: String?
-    let linkedHighlightDates: Set<String>
-    @ObservedObject var timer: TBTimer
+    let isModalOpen: Bool
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     let onSelectDate: (String) -> Void
@@ -1709,15 +1697,36 @@ private struct PlannerCalendarGridView: View {
     let onMovedToDate: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredLinkedTaskId: String? = nil
+    @State private var hoveredMultiDayEventId: String? = nil
     private let weekdaysEn = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
     private var gridLineColor: Color {
         colorScheme == .dark ? Color.white.opacity(0.14) : Color.primary.opacity(0.10)
     }
 
+    private var linkedHighlightDates: Set<String> {
+        guard let tid = hoveredLinkedTaskId, let task = planner.task(byId: tid) else { return [] }
+        var dates = Set(task.scheduledDates)
+        if let dl = task.deadline {
+            dates.insert(dl)
+        }
+        guard dates.count > 1 else { return [] }
+        return dates
+    }
+
+    private var hoveredEventRange: (start: String, end: String)? {
+        guard let eid = hoveredMultiDayEventId,
+              let ev = planner.event(byId: eid),
+              ev.startDate != ev.endDate else { return nil }
+        return (ev.startDate, ev.endDate)
+    }
+
     var body: some View {
         let cells = TBDateUtil.monthGridDays(year: year, month: month)
         let weekCount = cells.count / 7
+        let linkedDates = linkedHighlightDates
+        let evRange = hoveredEventRange
 
         VStack(spacing: 0) {
             // Weekday Header
@@ -1739,18 +1748,36 @@ private struct PlannerCalendarGridView: View {
                     HStack(spacing: 0) {
                         ForEach(0..<7, id: \.self) { col in
                             let cell = cells[row * 7 + col]
+                            let isLinked = linkedDates.contains(cell.dateStr)
+                            let cellLinkedTaskId: String? = isLinked ? hoveredLinkedTaskId : nil
+                            let cellLinkedEventId: String? = (evRange != nil && cell.dateStr >= evRange!.start && cell.dateStr <= evRange!.end)
+                                ? hoveredMultiDayEventId
+                                : nil
                             PlannerCalendarDayCellView(
                                 cell: cell,
                                 isToday: cell.dateStr == planner.todayDateStr,
                                 isSelected: cell.dateStr == selectedDate,
-                                isHovered: hoveredDate == cell.dateStr,
-                                isLinkedDay: linkedHighlightDates.contains(cell.dateStr),
-                                hoveredDate: $hoveredDate,
-                                hoveredTaskId: $hoveredTaskId,
-                                hoveredEventId: $hoveredEventId,
+                                isLinkedDay: isLinked,
+                                isModalOpen: isModalOpen,
+                                linkedHoveredTaskId: cellLinkedTaskId,
+                                linkedHoveredEventId: cellLinkedEventId,
                                 timer: timer,
                                 planner: planner,
                                 log: log,
+                                onHoverMultiDayTask: { taskId, over in
+                                    if over {
+                                        hoveredLinkedTaskId = taskId
+                                    } else if hoveredLinkedTaskId == taskId {
+                                        hoveredLinkedTaskId = nil
+                                    }
+                                },
+                                onHoverMultiDayEvent: { eventId, over in
+                                    if over {
+                                        hoveredMultiDayEventId = eventId
+                                    } else if hoveredMultiDayEventId == eventId {
+                                        hoveredMultiDayEventId = nil
+                                    }
+                                },
                                 onSelectDate: { onSelectDate(cell.dateStr) },
                                 onCreateTodo: { onOpenCreateForDate(cell.dateStr) },
                                 onOpenEditTask: { task in onOpenEditTask(task, cell.dateStr) },
@@ -1772,38 +1799,51 @@ private struct PlannerCalendarGridView: View {
         }
         .onHover { over in
             if !over {
-                hoveredDate = nil
-                hoveredTaskId = nil
-                hoveredEventId = nil
+                hoveredLinkedTaskId = nil
+                hoveredMultiDayEventId = nil
             }
         }
         .onChange(of: year) { _ in
-            hoveredDate = nil
-            hoveredTaskId = nil
-            hoveredEventId = nil
+            hoveredLinkedTaskId = nil
+            hoveredMultiDayEventId = nil
         }
         .onChange(of: month) { _ in
-            hoveredDate = nil
-            hoveredTaskId = nil
-            hoveredEventId = nil
+            hoveredLinkedTaskId = nil
+            hoveredMultiDayEventId = nil
+        }
+        .onChange(of: isModalOpen) { open in
+            if open {
+                hoveredLinkedTaskId = nil
+                hoveredMultiDayEventId = nil
+            }
         }
     }
 }
 
 private let tbActiveTaskAmber = Color(red: 0.90, green: 0.56, blue: 0.08)
 
+private func tbTaskSpansMultipleDays(_ task: TBTask) -> Bool {
+    if task.scheduledDates.count > 1 { return true }
+    if let dl = task.deadline {
+        if task.scheduledDates.isEmpty { return false }
+        return task.scheduledDates[0] != dl
+    }
+    return false
+}
+
 private struct PlannerCalendarDayCellView: View {
     let cell: TBMonthCell
     let isToday: Bool
     let isSelected: Bool
-    let isHovered: Bool
     let isLinkedDay: Bool
-    @Binding var hoveredDate: String?
-    @Binding var hoveredTaskId: String?
-    @Binding var hoveredEventId: String?
-    @ObservedObject var timer: TBTimer
+    let isModalOpen: Bool
+    let linkedHoveredTaskId: String?
+    let linkedHoveredEventId: String?
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
+    let onHoverMultiDayTask: (String, Bool) -> Void
+    let onHoverMultiDayEvent: (String, Bool) -> Void
     let onSelectDate: () -> Void
     let onCreateTodo: () -> Void
     let onOpenEditTask: (TBTask) -> Void
@@ -1811,11 +1851,12 @@ private struct PlannerCalendarDayCellView: View {
     let onMovedHere: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
     @State private var isDropTargeted = false
     @State private var isAddButtonHovered = false
 
     private var showFloatingAdd: Bool {
-        isHovered && !isDropTargeted
+        isHovered && !isDropTargeted && !isModalOpen
     }
 
     var body: some View {
@@ -1864,25 +1905,70 @@ private struct PlannerCalendarDayCellView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         // 1. Standalone Active Deadlines
                         ForEach(activeDeadlines) { task in
-                            calendarDeadlineChip(task: task, isDone: false)
+                            PlannerCalendarDeadlineChip(
+                                task: task,
+                                dateStr: cell.dateStr,
+                                isDone: false,
+                                isExternallyHighlighted: linkedHoveredTaskId == task.id,
+                                timer: timer,
+                                planner: planner,
+                                onHoverMultiDay: onHoverMultiDayTask,
+                                onOpenEdit: { onOpenEditTask(task) }
+                            )
                         }
 
                         // 2. Event Anchors (individual rounded chip per day)
                         ForEach(dayEvents) { event in
-                            calendarEventChip(event: event)
+                            PlannerCalendarEventChip(
+                                event: event,
+                                dateStr: cell.dateStr,
+                                isExternallyHighlighted: linkedHoveredEventId == event.id,
+                                planner: planner,
+                                onHoverMultiDay: onHoverMultiDayEvent,
+                                onOpenEdit: { onOpenEditEvent(event) }
+                            )
                         }
 
                         // 3. Active Tasks (if also due today, carries compact red Due accent)
                         ForEach(activeTasks) { task in
-                            calendarTaskChip(task: task, isDone: false, isDueToday: task.deadline == cell.dateStr)
+                            PlannerCalendarTaskChip(
+                                task: task,
+                                dateStr: cell.dateStr,
+                                isDone: false,
+                                isDueToday: task.deadline == cell.dateStr,
+                                isExternallyHighlighted: linkedHoveredTaskId == task.id,
+                                timer: timer,
+                                planner: planner,
+                                onHoverMultiDay: onHoverMultiDayTask,
+                                onOpenEdit: { onOpenEditTask(task) }
+                            )
                         }
 
                         // 4. Completed Tasks & Completed Deadlines at tail (Option B: soft green, no strikethrough)
                         ForEach(doneTasks) { task in
-                            calendarTaskChip(task: task, isDone: true, isDueToday: task.deadline == cell.dateStr)
+                            PlannerCalendarTaskChip(
+                                task: task,
+                                dateStr: cell.dateStr,
+                                isDone: true,
+                                isDueToday: task.deadline == cell.dateStr,
+                                isExternallyHighlighted: linkedHoveredTaskId == task.id,
+                                timer: timer,
+                                planner: planner,
+                                onHoverMultiDay: onHoverMultiDayTask,
+                                onOpenEdit: { onOpenEditTask(task) }
+                            )
                         }
                         ForEach(doneDeadlines) { task in
-                            calendarDeadlineChip(task: task, isDone: true)
+                            PlannerCalendarDeadlineChip(
+                                task: task,
+                                dateStr: cell.dateStr,
+                                isDone: true,
+                                isExternallyHighlighted: linkedHoveredTaskId == task.id,
+                                timer: timer,
+                                planner: planner,
+                                onHoverMultiDay: onHoverMultiDayTask,
+                                onOpenEdit: { onOpenEditTask(task) }
+                            )
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .topLeading)
@@ -1957,14 +2043,14 @@ private struct PlannerCalendarDayCellView: View {
         .animation(.easeOut(duration: 0.12), value: showFloatingAdd)
         .animation(.easeOut(duration: 0.10), value: isAddButtonHovered)
         .onHover { over in
-            if over {
-                hoveredDate = cell.dateStr
-            } else if hoveredDate == cell.dateStr {
-                hoveredDate = nil
+            isHovered = over
+            if !over {
+                isAddButtonHovered = false
             }
         }
-        .onChange(of: isHovered) { hovering in
-            if !hovering {
+        .onChange(of: isModalOpen) { open in
+            if open {
+                isHovered = false
                 isAddButtonHovered = false
             }
         }
@@ -1990,17 +2076,33 @@ private struct PlannerCalendarDayCellView: View {
         }
         return Color(NSColor.textBackgroundColor)
     }
+}
 
-    private func calendarTaskChip(task: TBTask, isDone: Bool, isDueToday: Bool) -> some View {
-        let isLinkedHover = (hoveredTaskId == task.id)
+private struct PlannerCalendarTaskChip: View {
+    let task: TBTask
+    let dateStr: String
+    let isDone: Bool
+    let isDueToday: Bool
+    let isExternallyHighlighted: Bool
+    let timer: TBTimer
+    let planner: TBPlannerStore
+    let onHoverMultiDay: (String, Bool) -> Void
+    let onOpenEdit: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isChipHovered = false
+
+    var body: some View {
+        let isHighlighted = isChipHovered || isExternallyHighlighted
+        let isMultiDay = tbTaskSpansMultipleDays(task)
         let border: Color = {
             if isDone {
-                return Color.green.opacity(isLinkedHover ? 0.78 : 0.45)
+                return Color.green.opacity(isHighlighted ? 0.78 : 0.45)
             }
             if isDueToday {
-                return Color.red.opacity(isLinkedHover ? 0.82 : 0.52)
+                return Color.red.opacity(isHighlighted ? 0.82 : 0.52)
             }
-            return tbActiveTaskAmber.opacity(colorScheme == .dark ? (isLinkedHover ? 0.85 : 0.58) : (isLinkedHover ? 0.85 : 0.52))
+            return tbActiveTaskAmber.opacity(colorScheme == .dark ? (isHighlighted ? 0.85 : 0.58) : (isHighlighted ? 0.85 : 0.52))
         }()
 
         return HStack(spacing: 3) {
@@ -2032,21 +2134,20 @@ private struct PlannerCalendarDayCellView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                onOpenEditTask(task)
+                onOpenEdit()
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .background(
             RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(border, lineWidth: isLinkedHover ? 1.5 : 1)
+                .strokeBorder(border, lineWidth: isHighlighted ? 1.5 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 4))
         .onHover { over in
-            if over {
-                hoveredTaskId = task.id
-            } else if hoveredTaskId == task.id {
-                hoveredTaskId = nil
+            isChipHovered = over
+            if isMultiDay {
+                onHoverMultiDay(task.id, over)
             }
         }
         .contextMenu {
@@ -2059,7 +2160,7 @@ private struct PlannerCalendarDayCellView: View {
                 }
             }
             Button("Edit...") {
-                onOpenEditTask(task)
+                onOpenEdit()
             }
             if let link = task.link, !link.isEmpty {
                 Button(TBLinkHelper.openableURL(for: link) != nil ? "Open Link" : "Copy Link") {
@@ -2067,7 +2168,7 @@ private struct PlannerCalendarDayCellView: View {
                 }
             }
             Button("Remove from Day") {
-                planner.unscheduleTaskOccurrence(taskId: task.id, from: cell.dateStr)
+                planner.unscheduleTaskOccurrence(taskId: task.id, from: dateStr)
             }
             Divider()
             Button("Delete") {
@@ -2075,16 +2176,33 @@ private struct PlannerCalendarDayCellView: View {
             }
         }
         .onDrag {
-            hoveredTaskId = nil
-            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-task", id: task.id, sourceDate: cell.dateStr))
+            isChipHovered = false
+            if isMultiDay {
+                onHoverMultiDay(task.id, false)
+            }
+            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-task", id: task.id, sourceDate: dateStr))
         }
     }
+}
 
-    private func calendarDeadlineChip(task: TBTask, isDone: Bool) -> some View {
-        let isLinkedHover = (hoveredTaskId == task.id)
+private struct PlannerCalendarDeadlineChip: View {
+    let task: TBTask
+    let dateStr: String
+    let isDone: Bool
+    let isExternallyHighlighted: Bool
+    let timer: TBTimer
+    let planner: TBPlannerStore
+    let onHoverMultiDay: (String, Bool) -> Void
+    let onOpenEdit: () -> Void
+
+    @State private var isChipHovered = false
+
+    var body: some View {
+        let isHighlighted = isChipHovered || isExternallyHighlighted
+        let isMultiDay = tbTaskSpansMultipleDays(task)
         let border: Color = isDone
-            ? Color.green.opacity(isLinkedHover ? 0.78 : 0.45)
-            : Color.red.opacity(isLinkedHover ? 0.82 : 0.52)
+            ? Color.green.opacity(isHighlighted ? 0.78 : 0.45)
+            : Color.red.opacity(isHighlighted ? 0.82 : 0.52)
 
         return HStack(spacing: 3) {
             Button {
@@ -2115,21 +2233,20 @@ private struct PlannerCalendarDayCellView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                onOpenEditTask(task)
+                onOpenEdit()
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .background(
             RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(border, lineWidth: isLinkedHover ? 1.5 : 1)
+                .strokeBorder(border, lineWidth: isHighlighted ? 1.5 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 4))
         .onHover { over in
-            if over {
-                hoveredTaskId = task.id
-            } else if hoveredTaskId == task.id {
-                hoveredTaskId = nil
+            isChipHovered = over
+            if isMultiDay {
+                onHoverMultiDay(task.id, over)
             }
         }
         .contextMenu {
@@ -2137,7 +2254,7 @@ private struct PlannerCalendarDayCellView: View {
                 planner.toggleTaskDone(id: task.id, timerIsIdle: timer.currentState == .idle)
             }
             Button("Edit...") {
-                onOpenEditTask(task)
+                onOpenEdit()
             }
             if let link = task.link, !link.isEmpty {
                 Button(TBLinkHelper.openableURL(for: link) != nil ? "Open Link" : "Copy Link") {
@@ -2150,13 +2267,29 @@ private struct PlannerCalendarDayCellView: View {
             }
         }
         .onDrag {
-            hoveredTaskId = nil
-            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-deadline", id: task.id, sourceDate: cell.dateStr))
+            isChipHovered = false
+            if isMultiDay {
+                onHoverMultiDay(task.id, false)
+            }
+            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-deadline", id: task.id, sourceDate: dateStr))
         }
     }
+}
 
-    private func calendarEventChip(event: TBEventAnchor) -> some View {
-        let isEventHovered = (hoveredEventId == event.id)
+private struct PlannerCalendarEventChip: View {
+    let event: TBEventAnchor
+    let dateStr: String
+    let isExternallyHighlighted: Bool
+    let planner: TBPlannerStore
+    let onHoverMultiDay: (String, Bool) -> Void
+    let onOpenEdit: () -> Void
+
+    @State private var isChipHovered = false
+
+    var body: some View {
+        let isHighlighted = isChipHovered || isExternallyHighlighted
+        let isMultiDay = event.startDate != event.endDate
+
         return HStack(spacing: 4) {
             Text(event.title)
                 .font(.system(size: 11.5))
@@ -2170,24 +2303,23 @@ private struct PlannerCalendarDayCellView: View {
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .strokeBorder(
-                    Color.accentColor.opacity(isEventHovered ? 0.78 : 0.42),
-                    lineWidth: isEventHovered ? 1.5 : 1
+                    Color.accentColor.opacity(isHighlighted ? 0.78 : 0.42),
+                    lineWidth: isHighlighted ? 1.5 : 1
                 )
         )
         .contentShape(RoundedRectangle(cornerRadius: 4))
         .onTapGesture {
-            onOpenEditEvent(event)
+            onOpenEdit()
         }
         .onHover { over in
-            if over {
-                hoveredEventId = event.id
-            } else if hoveredEventId == event.id {
-                hoveredEventId = nil
+            isChipHovered = over
+            if isMultiDay {
+                onHoverMultiDay(event.id, over)
             }
         }
         .contextMenu {
             Button("Edit...") {
-                onOpenEditEvent(event)
+                onOpenEdit()
             }
             Divider()
             Button("Delete") {
@@ -2195,8 +2327,11 @@ private struct PlannerCalendarDayCellView: View {
             }
         }
         .onDrag {
-            hoveredEventId = nil
-            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-event", id: event.id, sourceDate: cell.dateStr))
+            isChipHovered = false
+            if isMultiDay {
+                onHoverMultiDay(event.id, false)
+            }
+            return TBDragHelper.itemProvider(for: TBDragPayload(kind: "cal-event", id: event.id, sourceDate: dateStr))
         }
     }
 }
@@ -2266,9 +2401,45 @@ private struct CalendarCellDropDelegate: DropDelegate {
 
 // MARK: - Right Inspector (Schedule + Focus Log)
 
+private struct PlannerInspectorDayHeaderView: View {
+    let dateStr: String
+    let isToday: Bool
+    let stats: (seconds: Int, count: Int, overtimeSeconds: Int, abortedCount: Int)
+    @ObservedObject var timer: TBTimer
+    @ObservedObject var ticker: TBTimerTicker
+    @ObservedObject var log: TBLogger
+
+    var body: some View {
+        let liveSeconds = stats.seconds + ((isToday && timer.currentState == .work) ? ticker.currentElapsedSeconds : 0)
+
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(TBDateUtil.fullDisplay(dateStr))
+                        .font(.system(size: 14, weight: .semibold))
+                    if isToday {
+                        Text("Today")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.red)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.red.opacity(0.12)))
+                    }
+                }
+                Text("Focus \(log.formattedDuration(seconds: liveSeconds)) (\(stats.count)\(stats.abortedCount > 0 ? " · \(stats.abortedCount) aborted" : ""))")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+    }
+}
+
 private struct PlannerRightInspectorView: View {
     let dateStr: String
-    @ObservedObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     @Binding var inlineEdit: TBInlineEditTarget?
@@ -2286,34 +2457,21 @@ private struct PlannerRightInspectorView: View {
         let dayEvents = planner.eventsForDate(dateStr)
         let daySessions = log.workSessions(for: dateStr)
         let stats = log.validWorkStats(for: dateStr)
-        let liveSeconds = stats.seconds + ((isToday && timer.currentState == .work) ? timer.currentElapsedSeconds : 0)
         let breakdown = log.taskBreakdown(for: dateStr, tasks: planner.tasks)
         let yesterdayLeft = isToday ? planner.yesterdayUnfinished() : []
+        let otherActiveForMenu = daySessions.isEmpty ? [] : planner.otherActiveTasks(excludingDate: dateStr)
+        let completedOtherForMenu = daySessions.isEmpty ? [] : planner.tasks.filter { $0.isDone && !scheduledIds.contains($0.id) }
 
         VStack(alignment: .leading, spacing: 0) {
             // Day Header
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(TBDateUtil.fullDisplay(dateStr))
-                            .font(.system(size: 14, weight: .semibold))
-                        if isToday {
-                            Text("Today")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.red)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 4).fill(Color.red.opacity(0.12)))
-                        }
-                    }
-                    Text("Focus \(log.formattedDuration(seconds: liveSeconds)) (\(stats.count)\(stats.abortedCount > 0 ? " · \(stats.abortedCount) aborted" : ""))")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(14)
+            PlannerInspectorDayHeaderView(
+                dateStr: dateStr,
+                isToday: isToday,
+                stats: stats,
+                timer: timer,
+                ticker: timer.ticker,
+                log: log
+            )
 
             Divider()
 
@@ -2463,6 +2621,9 @@ private struct PlannerRightInspectorView: View {
                                 ForEach(daySessions) { session in
                                     InspectorSessionRowView(
                                         session: session,
+                                        dayTasks: dayTasks,
+                                        otherActive: otherActiveForMenu,
+                                        completedOther: completedOtherForMenu,
                                         planner: planner,
                                         log: log
                                     )
@@ -2483,7 +2644,7 @@ private struct PlannerRightInspectorView: View {
 
 private struct InspectorDeadlineStrip: View {
     let task: TBTask
-    @ObservedObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @Binding var inlineEdit: TBInlineEditTarget?
     let onOpenEdit: () -> Void
@@ -2708,7 +2869,7 @@ private struct InspectorEventStrip: View {
 private struct InspectorTaskRowView: View {
     let task: TBTask
     let dateStr: String
-    @ObservedObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     @Binding var inlineEdit: TBInlineEditTarget?
@@ -2943,6 +3104,9 @@ private struct InspectorTaskRowView: View {
 
 private struct InspectorSessionRowView: View {
     let session: TBSessionRecord
+    let dayTasks: [TBTask]
+    let otherActive: [TBTask]
+    let completedOther: [TBTask]
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
 
@@ -2954,11 +3118,6 @@ private struct InspectorSessionRowView: View {
     }
 
     var body: some View {
-        let dayTasks = planner.tasksForDate(session.date)
-        let dayTaskIds = Set(dayTasks.map(\.id))
-        let otherActive = planner.otherActiveTasks(excludingDate: session.date)
-        let completedOther = planner.tasks.filter { $0.isDone && !dayTaskIds.contains($0.id) }
-
         HStack(spacing: 8) {
             Text(log.sessionTimeRangeDisplay(session))
                 .font(.system(size: 11.5, design: .monospaced))

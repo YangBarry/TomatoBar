@@ -22,7 +22,7 @@ private struct VolumeSlider: View {
 }
 
 private struct TodayPopoverView: View {
-    @EnvironmentObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log = logger
 
@@ -127,7 +127,7 @@ private struct TodayPopoverView: View {
 private struct TodayPopoverTaskRow: View {
     let task: TBTask
     let todayStr: String
-    @ObservedObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     @Binding var editingTaskId: String?
@@ -788,15 +788,44 @@ struct SettingsView: View {
     }
 }
 
+private struct StatsTodayHeaderView: View {
+    @ObservedObject var timer: TBTimer
+    @ObservedObject var ticker: TBTimerTicker
+    @ObservedObject var log: TBLogger
+
+    private var liveTodayWorkSeconds: Int {
+        log.todayWorkSeconds + (timer.currentState == .work ? ticker.currentElapsedSeconds : 0)
+    }
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Today's Focus")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Text(log.formattedDuration(seconds: liveTodayWorkSeconds))
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .monospacedDigit()
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+                Text("Done / Overtime / Aborted")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Text("\(log.todayWorkCount) · +\(log.formattedDuration(seconds: log.todayOvertimeSeconds)) · \(log.todayAbortedCount) aborted")
+                    .font(.caption)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.bottom, 2)
+    }
+}
+
 private struct StatsView: View {
-    @EnvironmentObject var timer: TBTimer
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log = logger
     @State private var copiedToast = false
-
-    private var liveTodayWorkSeconds: Int {
-        log.todayWorkSeconds + (timer.currentState == .work ? timer.currentElapsedSeconds : 0)
-    }
 
     var body: some View {
         let breakdown = log.taskBreakdown(for: planner.todayDateStr, tasks: planner.tasks)
@@ -804,26 +833,7 @@ private struct StatsView: View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Today's Focus")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            Text(log.formattedDuration(seconds: liveTodayWorkSeconds))
-                                .font(.system(.title3, design: .rounded).weight(.semibold))
-                                .monospacedDigit()
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("Done / Overtime / Aborted")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            Text("\(log.todayWorkCount) · +\(log.formattedDuration(seconds: log.todayOvertimeSeconds)) · \(log.todayAbortedCount) aborted")
-                                .font(.caption)
-                                .monospacedDigit()
-                        }
-                    }
-                    .padding(.bottom, 2)
+                    StatsTodayHeaderView(timer: timer, ticker: timer.ticker, log: log)
 
                     if !breakdown.isEmpty {
                         Divider()
@@ -1034,7 +1044,12 @@ final class TBPopoverNavigation: ObservableObject {
         let calendar = defaults.object(forKey: Keys.showCalendar) as? Bool ?? true
         let lexi = defaults.object(forKey: Keys.showLexi) as? Bool ?? true
         let stats = defaults.object(forKey: Keys.showStats) as? Bool ?? true
-        let order = Self.normalizeOrder(defaults.stringArray(forKey: Keys.tabOrder))
+        let rawOrder = defaults.stringArray(forKey: Keys.tabOrder)
+        let order = Self.normalizeOrder(rawOrder)
+        let normalizedRaw = order.map(\.rawValue)
+        if let rawOrder = rawOrder, rawOrder != normalizedRaw {
+            defaults.set(normalizedRaw, forKey: Keys.tabOrder)
+        }
 
         self.showTabToday = today
         self.showTabCalendar = calendar
@@ -1317,18 +1332,124 @@ private struct LexiPopoverView: View {
     }
 }
 
-struct TBPopoverView: View {
+private struct PopoverPrimaryTimerRow: View {
     @ObservedObject var timer: TBTimer
+    @ObservedObject var ticker: TBTimerTicker
+    @State private var buttonHovered = false
+
+    private let startLabel = NSLocalizedString("TBPopoverView.start.label", value: "Start Focus", comment: "Start label")
+    private let stopLabel = NSLocalizedString("TBPopoverView.stop.label", value: "Stop", comment: "Stop label")
+    private let startRestLabel = NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start rest label")
+    private let skipRestLabel = NSLocalizedString("TBPopoverView.skipRest.label", value: "Start Focus", comment: "Skip rest label")
+
+    private var primaryButtonTitle: String {
+        switch timer.currentState {
+        case .idle:
+            return startLabel
+        case .work:
+            if buttonHovered {
+                return startRestLabel
+            }
+            return timer.isOvertime ? "Overtime \(ticker.timeLeftString) · Break" : ticker.timeLeftString
+        case .rest:
+            if buttonHovered {
+                return skipRestLabel
+            }
+            return "Break \(ticker.timeLeftString)"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                switch timer.currentState {
+                case .idle:
+                    timer.startStop()
+                    buttonHovered = false
+                    TBStatusItem.shared?.closePopover(nil)
+                case .work:
+                    timer.startRest()
+                case .rest:
+                    timer.skipRest()
+                    buttonHovered = false
+                    TBStatusItem.shared?.closePopover(nil)
+                }
+            } label: {
+                Text(primaryButtonTitle)
+                    .font(.system(.body).monospacedDigit())
+                    .frame(maxWidth: .infinity)
+            }
+            .onHover { over in
+                buttonHovered = over
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(timer.currentState == .rest ? .green : .red)
+            .controlSize(.large)
+
+            if timer.currentState != .idle {
+                Button {
+                    timer.stopToIdle()
+                } label: {
+                    Text(stopLabel)
+                        .font(.system(.callout))
+                }
+                .controlSize(.large)
+                .help("Stop and return to idle")
+            }
+        }
+    }
+}
+
+private struct PopoverTodaySummaryRow: View {
+    @ObservedObject var timer: TBTimer
+    @ObservedObject var ticker: TBTimerTicker
+    @ObservedObject var player: TBPlayer
+    let nav: TBPopoverNavigation
+    @ObservedObject var log: TBLogger
+
+    private var liveTodayWorkSeconds: Int {
+        log.todayWorkSeconds + (timer.currentState == .work ? ticker.currentElapsedSeconds : 0)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Today \(log.formattedDuration(seconds: liveTodayWorkSeconds)) (\(log.todayWorkCount)\(log.todayAbortedCount > 0 ? " · \(log.todayAbortedCount) aborted" : ""))")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Button {
+                nav.openSettings(scrollTo: "settings-audio")
+            } label: {
+                Text(player.audioMode.displayName)
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.14))
+                    .cornerRadius(4)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help("Switch background audio")
+            Button {
+                TBStatusItem.shared?.showPlannerWindow()
+            } label: {
+                Text("Planner")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut("d")
+        }
+    }
+}
+
+struct TBPopoverView: View {
+    let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var nav: TBPopoverNavigation
     @ObservedObject var lexi: TBLexiStore
-    @ObservedObject var log = logger
-    @State private var buttonHovered = false
-
-    private var startLabel = NSLocalizedString("TBPopoverView.start.label", value: "Start Focus", comment: "Start label")
-    private var stopLabel = NSLocalizedString("TBPopoverView.stop.label", value: "Stop", comment: "Stop label")
-    private var startRestLabel = NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start rest label")
-    private var skipRestLabel = NSLocalizedString("TBPopoverView.skipRest.label", value: "Start Focus", comment: "Skip rest label")
 
     init(
         timer: TBTimer,
@@ -1342,27 +1463,6 @@ struct TBPopoverView: View {
         self.lexi = lexi
     }
 
-    private var liveTodayWorkSeconds: Int {
-        log.todayWorkSeconds + (timer.currentState == .work ? timer.currentElapsedSeconds : 0)
-    }
-
-    private var primaryButtonTitle: String {
-        switch timer.currentState {
-        case .idle:
-            return startLabel
-        case .work:
-            if buttonHovered {
-                return startRestLabel
-            }
-            return timer.isOvertime ? "Overtime \(timer.timeLeftString) · Break" : timer.timeLeftString
-        case .rest:
-            if buttonHovered {
-                return skipRestLabel
-            }
-            return "Break \(timer.timeLeftString)"
-        }
-    }
-
     var body: some View {
         let today = planner.todayDateStr
         let todayUndone = planner.tasksForDate(today).filter { !$0.isDone }
@@ -1370,43 +1470,7 @@ struct TBPopoverView: View {
 
         VStack(alignment: .leading, spacing: 8) {
             // Row 1: Primary Timer CTA
-            HStack(spacing: 6) {
-                Button {
-                    switch timer.currentState {
-                    case .idle:
-                        timer.startStop()
-                        buttonHovered = false
-                        TBStatusItem.shared?.closePopover(nil)
-                    case .work:
-                        timer.startRest()
-                    case .rest:
-                        timer.skipRest()
-                        buttonHovered = false
-                        TBStatusItem.shared?.closePopover(nil)
-                    }
-                } label: {
-                    Text(primaryButtonTitle)
-                        .font(.system(.body).monospacedDigit())
-                        .frame(maxWidth: .infinity)
-                }
-                .onHover { over in
-                    buttonHovered = over
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(timer.currentState == .rest ? .green : .red)
-                .controlSize(.large)
-
-                if timer.currentState != .idle {
-                    Button {
-                        timer.stopToIdle()
-                    } label: {
-                        Text(stopLabel)
-                            .font(.system(.callout))
-                    }
-                    .controlSize(.large)
-                    .help("Stop and return to idle")
-                }
-            }
+            PopoverPrimaryTimerRow(timer: timer, ticker: timer.ticker)
 
             // Row 2: Active Task Picker Strip
             HStack(spacing: 6) {
@@ -1461,36 +1525,13 @@ struct TBPopoverView: View {
             )
 
             // Row 3: Today Summary + Audio + Planner Button
-            HStack(spacing: 6) {
-                Text("Today \(log.formattedDuration(seconds: liveTodayWorkSeconds)) (\(log.todayWorkCount)\(log.todayAbortedCount > 0 ? " · \(log.todayAbortedCount) aborted" : ""))")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Button {
-                    nav.openSettings(scrollTo: "settings-audio")
-                } label: {
-                    Text(timer.player.audioMode.displayName)
-                        .font(.caption2)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14))
-                        .cornerRadius(4)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.plain)
-                .help("Switch background audio")
-                Button {
-                    TBStatusItem.shared?.showPlannerWindow()
-                } label: {
-                    Text("Planner")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("d")
-            }
+            PopoverTodaySummaryRow(
+                timer: timer,
+                ticker: timer.ticker,
+                player: timer.player,
+                nav: nav,
+                log: logger
+            )
 
             // Row 4: Proportional Native-Style Tab Bar
             TBPopoverTabBar(nav: nav)
@@ -1499,15 +1540,13 @@ struct TBPopoverView: View {
             GroupBox {
                 switch nav.activeTab {
                 case .today:
-                    TodayPopoverView(planner: planner)
-                        .environmentObject(timer)
+                    TodayPopoverView(timer: timer, planner: planner)
                 case .calendar:
                     CalendarPopoverView(planner: planner)
                 case .lexi:
                     LexiPopoverView(lexi: lexi)
                 case .stats:
-                    StatsView(planner: planner)
-                        .environmentObject(timer)
+                    StatsView(timer: timer, planner: planner)
                 case .settings:
                     SettingsView(nav: nav)
                         .environmentObject(timer)

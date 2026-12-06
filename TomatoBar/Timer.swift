@@ -2,6 +2,24 @@ import KeyboardShortcuts
 import SwiftState
 import SwiftUI
 
+final class TBTimerTicker: ObservableObject {
+    @Published var timeLeftString: String = ""
+    @Published var currentElapsedSeconds: Int = 0
+
+    func update(timeLeft: String, elapsed: Int) {
+        if timeLeftString != timeLeft {
+            timeLeftString = timeLeft
+        }
+        if currentElapsedSeconds != elapsed {
+            currentElapsedSeconds = elapsed
+        }
+    }
+
+    func reset() {
+        update(timeLeft: "", elapsed: 0)
+    }
+}
+
 class TBTimer: ObservableObject {
     @AppStorage("overtimeEnabled") var overtimeEnabled = true
     @AppStorage("stopOnScreenLock") var stopOnScreenLock = true
@@ -15,18 +33,20 @@ class TBTimer: ObservableObject {
 
     private var stateMachine = TBStateMachine(state: .idle)
     public let player = TBPlayer()
+    public let ticker = TBTimerTicker()
+    private let timerQueue = DispatchQueue(label: "com.tomatobar.timer", qos: .utility)
     private var consecutiveWorkIntervals: Int = 0
     private var notificationCenter = TBNotificationCenter()
     private var finishTime: Date!
     private var sessionStartTime: Date?
     private var currentPlannedSeconds: Int = 0
-    private var timerFormatter = DateComponentsFormatter()
+    private var timer: DispatchSourceTimer?
 
     @Published var currentState: TBStateMachineStates = .idle
     @Published var isOvertime: Bool = false
-    @Published var timeLeftString: String = ""
-    @Published var currentElapsedSeconds: Int = 0
-    @Published var timer: DispatchSourceTimer?
+
+    var timeLeftString: String { ticker.timeLeftString }
+    var currentElapsedSeconds: Int { ticker.currentElapsedSeconds }
 
     init() {
         stateMachine.addRoutes(event: .startStop, transitions: [
@@ -59,10 +79,6 @@ class TBTimer: ObservableObject {
         stateMachine.addErrorHandler { ctx in
             print("state machine warning: <\(ctx)>")
         }
-
-        timerFormatter.unitsStyle = .positional
-        timerFormatter.allowedUnits = [.minute, .second]
-        timerFormatter.zeroFormattingBehavior = .pad
 
         KeyboardShortcuts.onKeyUp(for: .startStopTimer, action: primaryAction)
         KeyboardShortcuts.onKeyUp(for: .openPlanner, action: {
@@ -175,28 +191,43 @@ class TBTimer: ObservableObject {
         }
     }
 
-    func updateTimeLeft() {
+    func syncDisplayState() {
+        updateTimeLeft(forceTickerUpdate: true)
+    }
+
+    func updateTimeLeft(forceTickerUpdate: Bool = false) {
         guard finishTime != nil else {
             TBStatusItem.shared?.setTitle(title: nil)
+            if forceTickerUpdate || currentState == .idle {
+                ticker.reset()
+            }
             return
         }
 
         let now = Date()
+        let elapsed: Int
         if let start = sessionStartTime {
-            currentElapsedSeconds = max(0, Int(now.timeIntervalSince(start).rounded()))
+            elapsed = max(0, Int(now.timeIntervalSince(start).rounded()))
+        } else {
+            elapsed = 0
         }
 
         let rawTimeLeft = finishTime.timeIntervalSince(now)
+        let formattedTimeLeft: String
         if rawTimeLeft >= 0 {
             let secsLeft = Int(ceil(rawTimeLeft))
-            timeLeftString = formatSeconds(secsLeft)
+            formattedTimeLeft = formatSeconds(secsLeft)
         } else {
-            let overtimeSecs = Int( abs(rawTimeLeft).rounded() )
-            timeLeftString = "+" + formatSeconds(overtimeSecs)
+            let overtimeSecs = Int(abs(rawTimeLeft).rounded())
+            formattedTimeLeft = "+" + formatSeconds(overtimeSecs)
+        }
+
+        if forceTickerUpdate || (TBStatusItem.shared?.isAnyUIVisible ?? true) {
+            ticker.update(timeLeft: formattedTimeLeft, elapsed: elapsed)
         }
 
         if timer != nil, showTimerInMenuBar {
-            TBStatusItem.shared?.setTitle(title: timeLeftString)
+            TBStatusItem.shared?.setTitle(title: formattedTimeLeft)
         } else {
             TBStatusItem.shared?.setTitle(title: nil)
         }
@@ -208,9 +239,8 @@ class TBTimer: ObservableObject {
         }
         finishTime = Date().addingTimeInterval(TimeInterval(seconds))
 
-        let queue = DispatchQueue(label: "Timer")
-        timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        timer!.schedule(deadline: .now(), repeating: .seconds(1), leeway: .never)
+        timer = DispatchSource.makeTimerSource(queue: timerQueue)
+        timer!.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(50))
         timer!.setEventHandler(handler: onTimerTick)
         timer!.setCancelHandler(handler: onTimerCancel)
         timer!.resume()
@@ -273,7 +303,7 @@ class TBTimer: ObservableObject {
         isOvertime = false
         sessionStartTime = Date()
         currentPlannedSeconds = workIntervalLength * 60
-        currentElapsedSeconds = 0
+        ticker.update(timeLeft: formatSeconds(currentPlannedSeconds), elapsed: 0)
         TBStatusItem.shared?.setIcon(name: .work)
         player.playWindup()
         player.startTicking()
@@ -328,7 +358,7 @@ class TBTimer: ObservableObject {
         plannerStore.clearActiveTaskIfDone()
         isOvertime = false
         sessionStartTime = nil
-        currentElapsedSeconds = 0
+        ticker.reset()
     }
 
     private func onRestStart(context _: TBStateMachine.Context) {
@@ -351,7 +381,7 @@ class TBTimer: ObservableObject {
         TBStatusItem.shared?.setIcon(name: imgName)
         sessionStartTime = Date()
         currentPlannedSeconds = length * 60
-        currentElapsedSeconds = 0
+        ticker.update(timeLeft: formatSeconds(currentPlannedSeconds), elapsed: 0)
         startTimer(seconds: currentPlannedSeconds)
     }
 
@@ -387,14 +417,15 @@ class TBTimer: ObservableObject {
             )
         }
         sessionStartTime = nil
-        currentElapsedSeconds = 0
+        ticker.reset()
     }
 
     private func onIdleStart(context _: TBStateMachine.Context) {
         currentState = .idle
         isOvertime = false
         sessionStartTime = nil
-        currentElapsedSeconds = 0
+        finishTime = nil
+        ticker.reset()
         stopTimer()
         TBStatusItem.shared?.setIcon(name: .idle)
         consecutiveWorkIntervals = 0

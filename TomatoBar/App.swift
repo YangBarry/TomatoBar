@@ -10,6 +10,15 @@ extension NSImage.Name {
 }
 
 private let digitFont = NSFont.monospacedDigitSystemFont(ofSize: 0, weight: .regular)
+private let statusBarTitleAttributes: [NSAttributedString.Key: Any] = {
+    let paragraphStyle = NSMutableParagraphStyle()
+    paragraphStyle.lineHeightMultiple = 0.9
+    paragraphStyle.alignment = .center
+    return [
+        .font: digitFont,
+        .paragraphStyle: paragraphStyle
+    ]
+}()
 
 @main
 struct TBApp: App {
@@ -26,29 +35,25 @@ struct TBApp: App {
     }
 }
 
-class TBStatusItem: NSObject, NSApplicationDelegate {
+class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var popover = NSPopover()
     private var statusBarItem: NSStatusItem?
     private var plannerWindow: NSWindow?
+    private var lastDisplayedTitle: String? = "__unset__"
+    private var iconCache: [NSImage.Name: NSImage] = [:]
     public let timer = TBTimer()
     public let popoverNav = TBPopoverNavigation()
     public let lexiStore = TBLexiStore()
     static var shared: TBStatusItem!
 
+    var isAnyUIVisible: Bool {
+        popover.isShown || (plannerWindow?.isVisible == true)
+    }
+
     func applicationDidFinishLaunching(_: Notification) {
         setupMainMenu()
 
-        let view = TBPopoverView(
-            timer: timer,
-            planner: plannerStore,
-            nav: popoverNav,
-            lexi: lexiStore
-        )
-
         popover.behavior = .transient
-        popover.contentViewController = NSViewController()
-        popover.contentViewController?.view = NSHostingView(rootView: view)
-        updatePopoverSize(for: popoverNav.activeTab, async: false)
 
         statusBarItem = NSStatusBar.system.statusItem(
             withLength: NSStatusItem.variableLength
@@ -56,6 +61,24 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
         statusBarItem?.button?.imagePosition = .imageLeft
         setIcon(name: .idle)
         statusBarItem?.button?.action = #selector(TBStatusItem.togglePopover(_:))
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        plannerStore.flushPendingSave()
+        logger.flush()
+    }
+
+    private func ensurePopoverLoaded() {
+        guard popover.contentViewController == nil else { return }
+        let view = TBPopoverView(
+            timer: timer,
+            planner: plannerStore,
+            nav: popoverNav,
+            lexi: lexiStore
+        )
+        let vc = NSViewController()
+        vc.view = NSHostingView(rootView: view)
+        popover.contentViewController = vc
     }
 
     /// Standard App/Edit/Window menu so Cmd+C/V/X/A/Z/W work inside TextFields for LSUIElement apps.
@@ -90,24 +113,25 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
     }
 
     func setTitle(title: String?) {
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineHeightMultiple = 0.9
-        paragraphStyle.alignment = NSTextAlignment.center
+        guard title != lastDisplayedTitle else { return }
+        lastDisplayedTitle = title
 
         let attributedTitle = NSAttributedString(
             string: title != nil ? " \(title!)" : "",
-            attributes: [
-                NSAttributedString.Key.font: digitFont,
-                NSAttributedString.Key.paragraphStyle: paragraphStyle
-            ]
+            attributes: statusBarTitleAttributes
         )
         statusBarItem?.button?.attributedTitle = attributedTitle
     }
 
     func setIcon(name: NSImage.Name) {
+        if let cached = iconCache[name] {
+            statusBarItem?.button?.image = cached
+            return
+        }
         if let img = NSImage(named: name) {
             img.isTemplate = true
             img.size = NSSize(width: 16, height: 16)
+            iconCache[name] = img
             statusBarItem?.button?.image = img
             return
         }
@@ -115,6 +139,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
            let img = NSImage(contentsOf: url) {
             img.isTemplate = true
             img.size = NSSize(width: 16, height: 16)
+            iconCache[name] = img
             statusBarItem?.button?.image = img
             return
         }
@@ -135,8 +160,10 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
     }
 
     func showPopover(_: AnyObject?) {
+        ensurePopoverLoaded()
         plannerStore.refreshTodayDate()
         logger.recomputeStatsIfDayChanged()
+        timer.syncDisplayState()
         popoverNav.ensureValidActiveTab()
         updatePopoverSize(for: popoverNav.activeTab, async: false)
         if let button = statusBarItem?.button {
@@ -153,7 +180,6 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
         guard popoverNav.showTabLexi else { return }
         popoverNav.activeTab = .lexi
         lexiStore.requestFocus()
-        updatePopoverSize(for: .lexi, async: false)
         showPopover(nil)
     }
 
@@ -181,6 +207,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
     func showPlannerWindow() {
         plannerStore.refreshTodayDate()
         logger.recomputeStatsIfDayChanged()
+        timer.syncDisplayState()
         closePopover(nil)
         if plannerWindow == nil {
             let rootView = TBPlannerWindowView(timer: timer, planner: plannerStore)
@@ -192,6 +219,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
             window.setContentSize(NSSize(width: 1120, height: 720))
             window.center()
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.setFrameAutosaveName("TBPlannerWindow")
             plannerWindow = window
         }
@@ -199,8 +227,16 @@ class TBStatusItem: NSObject, NSApplicationDelegate {
         plannerWindow?.makeKeyAndOrderFront(nil)
     }
 
+    func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow,
+              closingWindow === plannerWindow else { return }
+        closingWindow.saveFrame(usingName: "TBPlannerWindow")
+        closingWindow.contentViewController = nil
+        plannerWindow = nil
+    }
+
     func closePlannerWindow() {
-        plannerWindow?.orderOut(nil)
+        plannerWindow?.close()
     }
 
     func togglePlannerWindow() {

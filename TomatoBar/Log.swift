@@ -139,6 +139,7 @@ class TBLogger: ObservableObject {
     public let dailySummaryJSONURL: URL
     public let eventsJSONLURL: URL
 
+    private let ioQueue = DispatchQueue(label: "com.tomatobar.logger.io", qos: .utility)
     private let encoder = JSONEncoder()
     private let prettyEncoder = JSONEncoder()
     private let isoFormatter = ISO8601DateFormatter()
@@ -148,6 +149,14 @@ class TBLogger: ObservableObject {
     private var dayChangeObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var lastStatsDate: String = ""
+    private var csvHeaderUpToDate: Bool = false
+
+    // Derived O(1) in-memory query caches
+    private var workSessionsByDate: [String: [TBSessionRecord]] = [:]
+    private var validStatsByDate: [String: (seconds: Int, count: Int, overtimeSeconds: Int, abortedCount: Int)] = [:]
+    private var taskTotalStatsById: [String: (seconds: Int, count: Int, days: Int)] = [:]
+    private var taskDayStatsMap: [String: [String: (seconds: Int, count: Int)]] = [:]
+    private var sessionTimeRangeCache: [String: String] = [:]
 
     @Published var allSessions: [TBSessionRecord] = []
     @Published var todayWorkSeconds: Int = 0
@@ -194,6 +203,7 @@ class TBLogger: ObservableObject {
 
         ensureDataDirectoryAndFiles()
         loadExistingSessions()
+        trimEventsLogIfNeededAsync()
 
         dayChangeObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged,
@@ -212,11 +222,34 @@ class TBLogger: ObservableObject {
     }
 
     deinit {
+        flush()
         if let obs = dayChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    func flush() {
+        ioQueue.sync {}
+    }
+
+    private func trimEventsLogIfNeededAsync() {
+        let url = eventsJSONLURL
+        ioQueue.async {
+            let maxBytes: UInt64 = 512 * 1024
+            let keepLines = 2500
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let fileSize = attrs[.size] as? UInt64,
+                  fileSize > maxBytes,
+                  let content = try? String(contentsOf: url, encoding: .utf8) else {
+                return
+            }
+            let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+            guard lines.count > keepLines else { return }
+            let trimmed = lines.suffix(keepLines).joined(separator: "\n") + "\n"
+            try? trimmed.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
@@ -269,45 +302,86 @@ class TBLogger: ObservableObject {
     }
 
     private func csvNeedsHeaderUpgrade() -> Bool {
-        guard let content = try? String(contentsOf: sessionsCSVURL, encoding: .utf8),
-              let firstLine = content.split(separator: "\n", maxSplits: 1).first else {
+        if csvHeaderUpToDate {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: sessionsCSVURL) else {
             return true
         }
-        return !firstLine.contains("task_label")
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 256),
+              let prefix = String(data: data, encoding: .utf8),
+              let firstLine = prefix.split(separator: "\n", maxSplits: 1).first else {
+            return true
+        }
+        let ok = firstLine.contains("task_label")
+        if ok {
+            csvHeaderUpToDate = true
+        }
+        return !ok
     }
 
     private func rewriteAllSessionsJSONL(_ records: [TBSessionRecord]) {
-        ensureDataDirectoryAndFiles()
-        var output = Data()
-        for rec in records {
-            if let data = try? encoder.encode(rec) {
-                output.append(data)
-                output.append(lineEnd)
+        let dirURL = dataDirectoryURL
+        let fileURL = sessionsJSONLURL
+        ioQueue.async {
+            Self.ensureDirExists(dirURL)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            var output = Data()
+            for rec in records {
+                if let data = try? enc.encode(rec) {
+                    output.append(data)
+                    output.append(lineEnd)
+                }
             }
+            try? output.write(to: fileURL, options: .atomic)
         }
-        try? output.write(to: sessionsJSONLURL, options: .atomic)
     }
 
     private func rewriteAllSessionsCSV(_ records: [TBSessionRecord]) {
-        ensureDataDirectoryAndFiles()
+        let dirURL = dataDirectoryURL
+        let fileURL = sessionsCSVURL
         var csv = csvHeaderV3
         for rec in records {
             csv.append(csvLine(for: rec))
         }
-        try? csv.write(to: sessionsCSVURL, atomically: true, encoding: .utf8)
+        csvHeaderUpToDate = true
+        ioQueue.async {
+            Self.ensureDirExists(dirURL)
+            try? csv.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func ensureDirExists(_ dirURL: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
     }
 
     func append(event: TBLogEvent) {
-        ensureDataDirectoryAndFiles()
+        let dirURL = dataDirectoryURL
+        let fileURL = eventsJSONLURL
+        let jsonData: Data
         do {
-            let jsonData = try encoder.encode(event)
-            if let handle = try? FileHandle(forWritingTo: eventsJSONLURL) {
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: jsonData + lineEnd)
-            }
+            jsonData = try encoder.encode(event)
         } catch {
-            print("cannot write event log: \(error)")
+            print("cannot encode event log: \(error)")
+            return
+        }
+        ioQueue.async {
+            Self.ensureDirExists(dirURL)
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: fileURL.path) {
+                fm.createFile(atPath: fileURL.path, contents: nil)
+            }
+            if let handle = try? FileHandle(forWritingTo: fileURL) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: jsonData + lineEnd)
+            }
         }
     }
 
@@ -356,22 +430,41 @@ class TBLogger: ObservableObject {
         let applyAndPersist = {
             self.allSessions.append(record)
 
-            // 1. Append to sessions.jsonl
-            if let jsonData = try? self.encoder.encode(record),
-               let handle = try? FileHandle(forWritingTo: self.sessionsJSONLURL) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: jsonData + lineEnd)
+            let jsonData = try? self.encoder.encode(record)
+            let needsUpgrade = self.csvNeedsHeaderUpgrade()
+            let csvRowData = needsUpgrade ? nil : self.csvLine(for: record).data(using: .utf8)
+            let allSnapshot = needsUpgrade ? self.allSessions : nil
+            let dirURL = self.dataDirectoryURL
+            let jsonlURL = self.sessionsJSONLURL
+            let csvURL = self.sessionsCSVURL
+
+            if needsUpgrade, let snapshot = allSnapshot {
+                self.rewriteAllSessionsCSV(snapshot)
             }
 
-            // 2. Append to or upgrade sessions.csv
-            if self.csvNeedsHeaderUpgrade() {
-                self.rewriteAllSessionsCSV(self.allSessions)
-            } else if let csvData = self.csvLine(for: record).data(using: .utf8),
-                      let handle = try? FileHandle(forWritingTo: self.sessionsCSVURL) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: csvData)
+            self.ioQueue.async {
+                Self.ensureDirExists(dirURL)
+                let fm = FileManager.default
+                if let jsonData = jsonData {
+                    if !fm.fileExists(atPath: jsonlURL.path) {
+                        fm.createFile(atPath: jsonlURL.path, contents: nil)
+                    }
+                    if let handle = try? FileHandle(forWritingTo: jsonlURL) {
+                        defer { try? handle.close() }
+                        _ = try? handle.seekToEnd()
+                        try? handle.write(contentsOf: jsonData + lineEnd)
+                    }
+                }
+                if let csvRowData = csvRowData {
+                    if !fm.fileExists(atPath: csvURL.path) {
+                        try? csvHeaderV3.write(to: csvURL, atomically: true, encoding: .utf8)
+                    }
+                    if let handle = try? FileHandle(forWritingTo: csvURL) {
+                        defer { try? handle.close() }
+                        _ = try? handle.seekToEnd()
+                        try? handle.write(contentsOf: csvRowData)
+                    }
+                }
             }
 
             self.recomputeStats()
@@ -429,6 +522,10 @@ class TBLogger: ObservableObject {
 
         var byDate: [String: TBDailySummary] = [:]
         var tasksByDate: [String: [String: TBTaskDaySummary]] = [:]
+        var newWorkByDate: [String: [TBSessionRecord]] = [:]
+        var newValidStatsByDate: [String: (seconds: Int, count: Int, overtimeSeconds: Int, abortedCount: Int)] = [:]
+        var newTaskTotals: [String: (seconds: Int, count: Int, days: Set<String>)] = [:]
+        var newTaskDayStats: [String: [String: (seconds: Int, count: Int)]] = [:]
 
         for session in allSessions {
             var summary = byDate[session.date] ?? TBDailySummary(
@@ -447,7 +544,10 @@ class TBLogger: ObservableObject {
             )
 
             if session.type == "work" {
+                newWorkByDate[session.date, default: []].append(session)
+                var daySt = newValidStatsByDate[session.date] ?? (0, 0, 0, 0)
                 if session.isAbortedWork {
+                    daySt.abortedCount += 1
                     summary.abortedWorkSessions += 1
                     summary.abortedWorkSeconds += session.actualSeconds
                     if session.endReason == "aborted_screen_lock" {
@@ -461,6 +561,10 @@ class TBLogger: ObservableObject {
                         todayAbortedSecs += session.actualSeconds
                     }
                 } else {
+                    daySt.seconds += session.actualSeconds
+                    daySt.count += 1
+                    daySt.overtimeSeconds += session.overtimeSeconds
+
                     summary.workSessions += 1
                     if session.completedTarget {
                         summary.completedTargetSessions += 1
@@ -468,6 +572,21 @@ class TBLogger: ObservableObject {
                     summary.totalWorkSeconds += session.actualSeconds
                     summary.totalWorkMinutes = (Double(summary.totalWorkSeconds) / 60.0 * 100).rounded() / 100.0
                     summary.totalOvertimeSeconds += session.overtimeSeconds
+
+                    if let tid = session.taskId {
+                        var tTot = newTaskTotals[tid] ?? (0, 0, Set<String>())
+                        tTot.seconds += session.actualSeconds
+                        tTot.count += 1
+                        tTot.days.insert(session.date)
+                        newTaskTotals[tid] = tTot
+
+                        var dMap = newTaskDayStats[session.date] ?? [:]
+                        var td = dMap[tid] ?? (0, 0)
+                        td.seconds += session.actualSeconds
+                        td.count += 1
+                        dMap[tid] = td
+                        newTaskDayStats[session.date] = dMap
+                    }
 
                     let taskKey = session.taskId ?? "__unassigned__"
                     let resolvedTitle = session.taskTitle ?? (session.taskId != nil ? "Deleted Task" : "Unassigned")
@@ -498,6 +617,7 @@ class TBLogger: ObservableObject {
                         todayCount += 1
                     }
                 }
+                newValidStatsByDate[session.date] = daySt
             } else if session.type == "rest" {
                 summary.totalRestSeconds += session.actualSeconds
                 if session.date == today {
@@ -507,6 +627,15 @@ class TBLogger: ObservableObject {
 
             byDate[session.date] = summary
         }
+
+        for key in newWorkByDate.keys {
+            newWorkByDate[key]?.sort { $0.startTime < $1.startTime }
+        }
+
+        workSessionsByDate = newWorkByDate
+        validStatsByDate = newValidStatsByDate
+        taskTotalStatsById = newTaskTotals.mapValues { ($0.seconds, $0.count, $0.days.count) }
+        taskDayStatsMap = newTaskDayStats
 
         for (date, map) in tasksByDate {
             let sortedTasks = map.values.sorted { a, b in
@@ -525,51 +654,38 @@ class TBLogger: ObservableObject {
         let sortedSummaries = byDate.values.sorted { $0.date > $1.date }
         recentDailySummaries = Array(sortedSummaries.prefix(7))
 
-        if let summaryData = try? prettyEncoder.encode(sortedSummaries) {
-            try? summaryData.write(to: dailySummaryJSONURL, options: .atomic)
+        let summaryURL = dailySummaryJSONURL
+        let dirURL = dataDirectoryURL
+        ioQueue.async {
+            Self.ensureDirExists(dirURL)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let summaryData = try? enc.encode(sortedSummaries) {
+                try? summaryData.write(to: summaryURL, options: .atomic)
+            }
         }
     }
 
     // MARK: - Task & Day Queries
 
     func workSessions(for dateStr: String) -> [TBSessionRecord] {
-        allSessions
-            .filter { $0.date == dateStr && $0.type == "work" }
-            .sorted { $0.startTime < $1.startTime }
+        workSessionsByDate[dateStr] ?? []
     }
 
     func validWorkStats(for dateStr: String) -> (seconds: Int, count: Int, overtimeSeconds: Int, abortedCount: Int) {
-        var secs = 0
-        var cnt = 0
-        var ot = 0
-        var aborted = 0
-        for s in allSessions where s.date == dateStr && s.type == "work" {
-            if s.isAbortedWork {
-                aborted += 1
-            } else {
-                secs += s.actualSeconds
-                cnt += 1
-                ot += s.overtimeSeconds
-            }
-        }
-        return (secs, cnt, ot, aborted)
+        validStatsByDate[dateStr] ?? (0, 0, 0, 0)
     }
 
     func taskFocusStats(taskId: String, on dateStr: String? = nil) -> (seconds: Int, count: Int, days: Int) {
-        var secs = 0
-        var cnt = 0
-        var days = Set<String>()
-        for s in allSessions where s.type == "work" && !s.isAbortedWork && s.taskId == taskId {
-            if let d = dateStr, s.date != d { continue }
-            secs += s.actualSeconds
-            cnt += 1
-            days.insert(s.date)
+        if let d = dateStr {
+            guard let st = taskDayStatsMap[d]?[taskId] else { return (0, 0, 0) }
+            return (st.seconds, st.count, st.seconds > 0 ? 1 : 0)
         }
-        return (secs, cnt, days.count)
+        return taskTotalStatsById[taskId] ?? (0, 0, 0)
     }
 
     func taskBreakdown(for dateStr: String, tasks: [TBTask]) -> [TBTaskBreakdownRow] {
-        let valid = allSessions.filter { $0.date == dateStr && $0.type == "work" && !$0.isAbortedWork }
+        let valid = (workSessionsByDate[dateStr] ?? []).filter { !$0.isAbortedWork }
         let totalSecs = valid.reduce(0) { $0 + $1.actualSeconds }
         guard totalSecs > 0 else { return [] }
 
@@ -609,6 +725,9 @@ class TBLogger: ObservableObject {
     }
 
     func sessionTimeRangeDisplay(_ session: TBSessionRecord) -> String {
+        if let cached = sessionTimeRangeCache[session.id] {
+            return cached
+        }
         hmFormatter.timeZone = TimeZone.current
         let startDisp: String
         if let sDate = isoParser.date(from: session.startTime) {
@@ -622,7 +741,9 @@ class TBLogger: ObservableObject {
         } else {
             endDisp = String(session.endTime.dropFirst(11).prefix(5))
         }
-        return "\(startDisp)–\(endDisp)"
+        let formatted = "\(startDisp)–\(endDisp)"
+        sessionTimeRangeCache[session.id] = formatted
+        return formatted
     }
 
     func formattedDuration(seconds: Int) -> String {

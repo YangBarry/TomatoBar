@@ -35,7 +35,6 @@ static dictionary_get_name_fn resolve_get_name(void) {
 
 static int g_initialized = 0;
 static DCSDictionaryRef g_bilingual = NULL;
-static CFTypeRef g_dicts = NULL; /* held for the process lifetime to keep g_bilingual valid */
 
 /* Identify the Simplified-Chinese <-> English bilingual dictionary.
  *
@@ -85,7 +84,7 @@ static void pick_bilingual(CFTypeRef dicts, dictionary_get_name_fn get_name) {
     for (CFIndex i = 0; i < count; i++) {
         DCSDictionaryRef d = (DCSDictionaryRef)values[i];
         if (name_is_bilingual(get_name(d))) {
-            g_bilingual = d;
+            g_bilingual = (DCSDictionaryRef)CFRetain(d);
             break;
         }
     }
@@ -102,8 +101,8 @@ static void init_bilingual(void) {
 
     CFTypeRef dicts = copy_available();
     if (!dicts) return;
-    g_dicts = dicts; /* intentionally retained for the app's lifetime */
     pick_bilingual(dicts, get_name);
+    CFRelease(dicts);
 }
 
 bool cdict_bilingual_available(void) {

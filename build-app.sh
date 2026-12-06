@@ -3,9 +3,13 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR"
+KEEP_LOCAL=false
+if [ "${1:-}" = "--keep-local" ]; then
+    KEEP_LOCAL=true
+fi
 
 echo "==> Building TomatoBar (Release)..."
-swift build -c release
+swift build -c release -Xlinker -dead_strip
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 APP_BUNDLE="$PROJECT_DIR/TomatoBar.app"
@@ -18,10 +22,15 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/TomatoBar" "$MACOS_DIR/TomatoBar"
 chmod +x "$MACOS_DIR/TomatoBar"
+strip -x "$MACOS_DIR/TomatoBar"
 
-# Copy SPM resource bundles
+# Copy SPM resource bundles (skip unused macOS 10.14 LaunchAtLogin helper archive; macOS 13+ uses SMAppService)
 for bundle in "$BIN_DIR"/*.bundle; do
     if [ -d "$bundle" ]; then
+        bundle_name="$(basename "$bundle")"
+        if [ "$bundle_name" = "LaunchAtLogin_LaunchAtLogin.bundle" ]; then
+            continue
+        fi
         cp -R "$bundle" "$RESOURCES_DIR/"
     fi
 done
@@ -31,10 +40,10 @@ if [ -d "TomatoBar/en.lproj" ]; then
     cp -R "TomatoBar/en.lproj" "$RESOURCES_DIR/"
 fi
 
-# Copy audio assets
-cp TomatoBar/Assets.xcassets/windup.dataset/windup.wav "$RESOURCES_DIR/windup.wav"
-cp TomatoBar/Assets.xcassets/ding.dataset/ding.wav "$RESOURCES_DIR/ding.wav"
-cp TomatoBar/Assets.xcassets/ticking.dataset/ticking.wav "$RESOURCES_DIR/ticking.wav"
+# Copy lossless compressed audio assets
+cp TomatoBar/Assets.xcassets/windup.dataset/windup.caf "$RESOURCES_DIR/windup.caf"
+cp TomatoBar/Assets.xcassets/ding.dataset/ding.caf "$RESOURCES_DIR/ding.caf"
+cp TomatoBar/Assets.xcassets/ticking.dataset/ticking.caf "$RESOURCES_DIR/ticking.caf"
 
 # Copy menu bar icons (1x, 2x, 3x)
 for icon in BarIconIdle BarIconWork BarIconShortRest BarIconLongRest; do
@@ -107,4 +116,9 @@ EOF
 codesign --force --deep --sign - "$APP_BUNDLE"
 rm -rf "/Applications/TomatoBar.app"
 cp -R "$APP_BUNDLE" "/Applications/TomatoBar.app"
-echo "==> Successfully built: $APP_BUNDLE (and synced to /Applications/TomatoBar.app)"
+if [ "$KEEP_LOCAL" = false ]; then
+    rm -rf "$APP_BUNDLE"
+    echo "==> Successfully built and installed: /Applications/TomatoBar.app"
+else
+    echo "==> Successfully built: $APP_BUNDLE (and synced to /Applications/TomatoBar.app)"
+fi

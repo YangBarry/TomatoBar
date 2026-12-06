@@ -8,6 +8,7 @@ class TBPlannerStore: ObservableObject {
     public let dataDirectoryURL: URL
     public let plannerJSONURL: URL
 
+    private let ioQueue = DispatchQueue(label: "com.tomatobar.planner.io", qos: .utility)
     private let prettyEncoder: JSONEncoder = {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -16,12 +17,35 @@ class TBPlannerStore: ObservableObject {
 
     private static let dismissedYesterdayKey = "TBDismissedYesterdayDate"
 
-    @Published var tasks: [TBTask] = []
-    @Published var events: [TBEventAnchor] = []
+    private var isLoading = false
+    private var pendingSaveWorkItem: DispatchWorkItem?
+    private var pendingSaveSnapshot: TBPlannerData?
+
+    // Derived O(1) in-memory indexes rebuilt on data changes
+    private var taskByIdMap: [String: TBTask] = [:]
+    private var eventByIdMap: [String: TBEventAnchor] = [:]
+    private var tasksByDateMap: [String: [TBTask]] = [:]
+    private var deadlinesByDateMap: [String: [TBTask]] = [:]
+    private var sortedEvents: [TBEventAnchor] = []
+    private var backlogAllCached: [TBTask] = []
+    private var backlogByLabelMap: [String: [TBTask]] = [:]
+    private var cachedYesterdayUnfinished: [TBTask] = []
+    private var cachedUpcoming60: [TBUpcomingItem] = []
+
+    @Published var tasks: [TBTask] = [] {
+        didSet { if !isLoading { rebuildIndexes() } }
+    }
+    @Published var events: [TBEventAnchor] = [] {
+        didSet { if !isLoading { rebuildIndexes() } }
+    }
     @Published var activeTaskId: String? = nil
     @Published var labelOrder: [String] = TBTask.seedLabels
-    @Published var todayDateStr: String = TBDateUtil.todayString()
-    @Published var dismissedYesterdayDate: String? = UserDefaults.standard.string(forKey: "TBDismissedYesterdayDate")
+    @Published var todayDateStr: String = TBDateUtil.todayString() {
+        didSet { if !isLoading && todayDateStr != oldValue { rebuildDateSensitiveCaches() } }
+    }
+    @Published var dismissedYesterdayDate: String? = UserDefaults.standard.string(forKey: "TBDismissedYesterdayDate") {
+        didSet { if !isLoading && dismissedYesterdayDate != oldValue { rebuildDateSensitiveCaches() } }
+    }
 
     var allLabels: [String] {
         labelOrder
@@ -60,11 +84,124 @@ class TBPlannerStore: ObservableObject {
     }
 
     deinit {
+        flushPendingSave()
         if let obs = dayChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    private func rebuildIndexes() {
+        var idToTask: [String: TBTask] = [:]
+        idToTask.reserveCapacity(tasks.count)
+        var byDate: [String: [TBTask]] = [:]
+        var byDeadline: [String: [TBTask]] = [:]
+        var backlogAll: [TBTask] = []
+        var backlogByLbl: [String: [TBTask]] = [:]
+
+        for task in tasks {
+            idToTask[task.id] = task
+            if task.scheduledDates.isEmpty {
+                if !task.isDone {
+                    backlogAll.append(task)
+                    backlogByLbl[task.label, default: []].append(task)
+                }
+            } else {
+                for dateStr in task.scheduledDates {
+                    byDate[dateStr, default: []].append(task)
+                }
+            }
+            if let dl = task.deadline {
+                byDeadline[dl, default: []].append(task)
+            }
+        }
+
+        let daySort: (TBTask, TBTask) -> Bool = { a, b in
+            if a.isDone != b.isDone { return !a.isDone }
+            return a.order < b.order
+        }
+        for key in byDate.keys {
+            byDate[key]?.sort(by: daySort)
+        }
+        for key in byDeadline.keys {
+            byDeadline[key]?.sort(by: daySort)
+        }
+        backlogAll.sort { $0.order < $1.order }
+        for key in backlogByLbl.keys {
+            backlogByLbl[key]?.sort { $0.order < $1.order }
+        }
+
+        var idToEvent: [String: TBEventAnchor] = [:]
+        idToEvent.reserveCapacity(events.count)
+        for ev in events {
+            idToEvent[ev.id] = ev
+        }
+        let orderedEvents = events.sorted { a, b in
+            if a.startDate != b.startDate { return a.startDate < b.startDate }
+            return a.title < b.title
+        }
+
+        taskByIdMap = idToTask
+        eventByIdMap = idToEvent
+        tasksByDateMap = byDate
+        deadlinesByDateMap = byDeadline
+        sortedEvents = orderedEvents
+        backlogAllCached = backlogAll
+        backlogByLabelMap = backlogByLbl
+
+        rebuildDateSensitiveCaches()
+    }
+
+    private func rebuildDateSensitiveCaches() {
+        cachedYesterdayUnfinished = computeYesterdayUnfinished(todayStr: todayDateStr)
+        cachedUpcoming60 = computeUpcomingItems(base: todayDateStr, horizonDays: 60)
+    }
+
+    private func computeYesterdayUnfinished(todayStr: String) -> [TBTask] {
+        if dismissedYesterdayDate == todayStr { return [] }
+        let yesterday = TBDateUtil.addingDays(todayStr, -1)
+        let yesterdayTasks = tasksByDateMap[yesterday] ?? []
+        return yesterdayTasks.filter { !$0.isDone && !$0.scheduledDates.contains(where: { $0 >= todayStr }) }
+    }
+
+    private func computeUpcomingItems(base: String, horizonDays: Int) -> [TBUpcomingItem] {
+        var result: [TBUpcomingItem] = []
+
+        for task in tasks {
+            guard let dl = task.deadline, !task.isDone else { continue }
+            let diff = TBDateUtil.daysBetween(base, dl)
+            if diff >= 0 && diff <= horizonDays {
+                result.append(TBUpcomingItem(
+                    id: "dl-\(task.id)",
+                    kind: .deadline(taskId: task.id),
+                    date: dl,
+                    endDate: dl,
+                    title: task.title,
+                    daysAway: diff
+                ))
+            }
+        }
+
+        for ev in sortedEvents {
+            let diffEnd = TBDateUtil.daysBetween(base, ev.endDate)
+            let diffStart = TBDateUtil.daysBetween(base, ev.startDate)
+            if diffEnd >= 0 && diffStart <= horizonDays {
+                result.append(TBUpcomingItem(
+                    id: "ev-\(ev.id)",
+                    kind: .event(eventId: ev.id),
+                    date: ev.startDate,
+                    endDate: ev.endDate,
+                    title: ev.title,
+                    daysAway: max(0, diffStart)
+                ))
+            }
+        }
+
+        return result.sorted { a, b in
+            if a.date != b.date { return a.date < b.date }
+            return a.title < b.title
         }
     }
 
@@ -78,6 +215,11 @@ class TBPlannerStore: ObservableObject {
     // MARK: - Persistence
 
     func load() {
+        isLoading = true
+        defer {
+            isLoading = false
+            rebuildIndexes()
+        }
         let fm = FileManager.default
         guard fm.fileExists(atPath: plannerJSONURL.path),
               let data = try? Data(contentsOf: plannerJSONURL),
@@ -128,10 +270,6 @@ class TBPlannerStore: ObservableObject {
     }
 
     func save() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: dataDirectoryURL.path) {
-            try? fm.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
-        }
         let payload = TBPlannerData(
             schemaVersion: 1,
             tasks: tasks,
@@ -140,8 +278,45 @@ class TBPlannerStore: ObservableObject {
             labelOrder: labelOrder,
             customLabels: nil
         )
-        if let data = try? prettyEncoder.encode(payload) {
-            try? data.write(to: plannerJSONURL, options: .atomic)
+        pendingSaveSnapshot = payload
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, let snapshot = self.pendingSaveSnapshot else { return }
+            self.pendingSaveSnapshot = nil
+            self.pendingSaveWorkItem = nil
+            let dirURL = self.dataDirectoryURL
+            let fileURL = self.plannerJSONURL
+            self.ioQueue.async {
+                Self.writeSnapshot(snapshot, directoryURL: dirURL, fileURL: fileURL)
+            }
+        }
+        pendingSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    func flushPendingSave() {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        let snapshot = pendingSaveSnapshot
+        pendingSaveSnapshot = nil
+        let dirURL = dataDirectoryURL
+        let fileURL = plannerJSONURL
+        ioQueue.sync {
+            if let snapshot = snapshot {
+                Self.writeSnapshot(snapshot, directoryURL: dirURL, fileURL: fileURL)
+            }
+        }
+    }
+
+    private static func writeSnapshot(_ payload: TBPlannerData, directoryURL: URL, fileURL: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: directoryURL.path) {
+            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(payload) {
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
 
@@ -182,9 +357,11 @@ class TBPlannerStore: ObservableObject {
               !labelOrder.contains(newLabel),
               let idx = labelOrder.firstIndex(of: oldLabel) else { return false }
         labelOrder[idx] = newLabel
-        for i in tasks.indices where tasks[i].label == oldLabel {
-            tasks[i].label = newLabel
+        var updatedTasks = tasks
+        for i in updatedTasks.indices where updatedTasks[i].label == oldLabel {
+            updatedTasks[i].label = newLabel
         }
+        tasks = updatedTasks
         save()
         return true
     }
@@ -194,9 +371,11 @@ class TBPlannerStore: ObservableObject {
         guard label != TBTask.defaultLabel else { return false }
         guard labelOrder.contains(label) else { return false }
         labelOrder.removeAll { $0 == label }
-        for i in tasks.indices where tasks[i].label == label {
-            tasks[i].label = TBTask.defaultLabel
+        var updatedTasks = tasks
+        for i in updatedTasks.indices where updatedTasks[i].label == label {
+            updatedTasks[i].label = TBTask.defaultLabel
         }
+        tasks = updatedTasks
         save()
         return true
     }
@@ -205,106 +384,53 @@ class TBPlannerStore: ObservableObject {
 
     var activeTask: TBTask? {
         guard let aid = activeTaskId else { return nil }
-        return tasks.first { $0.id == aid }
+        return taskByIdMap[aid]
     }
 
     func task(byId id: String?) -> TBTask? {
         guard let id = id else { return nil }
-        return tasks.first { $0.id == id }
+        return taskByIdMap[id]
     }
 
     func event(byId id: String?) -> TBEventAnchor? {
         guard let id = id else { return nil }
-        return events.first { $0.id == id }
+        return eventByIdMap[id]
     }
 
     /// Undone tasks first in user order, completed tasks automatically at tail.
     func tasksForDate(_ dateStr: String) -> [TBTask] {
-        tasks
-            .filter { $0.scheduledDates.contains(dateStr) }
-            .sorted { a, b in
-                if a.isDone != b.isDone { return !a.isDone }
-                return a.order < b.order
-            }
+        tasksByDateMap[dateStr] ?? []
     }
 
     func backlogTasks() -> [TBTask] {
-        tasks
-            .filter { $0.scheduledDates.isEmpty && !$0.isDone }
-            .sorted { $0.order < $1.order }
+        backlogAllCached
     }
 
     func backlogTasks(forLabel label: String) -> [TBTask] {
-        tasks
-            .filter { $0.scheduledDates.isEmpty && !$0.isDone && $0.label == label }
-            .sorted { $0.order < $1.order }
+        backlogByLabelMap[label] ?? []
     }
 
     func deadlinesForDate(_ dateStr: String) -> [TBTask] {
-        tasks
-            .filter { $0.deadline == dateStr }
-            .sorted { a, b in
-                if a.isDone != b.isDone { return !a.isDone }
-                return a.order < b.order
-            }
+        deadlinesByDateMap[dateStr] ?? []
     }
 
     func eventsForDate(_ dateStr: String) -> [TBEventAnchor] {
-        events
-            .filter { dateStr >= $0.startDate && dateStr <= $0.endDate }
-            .sorted { a, b in
-                if a.startDate != b.startDate { return a.startDate < b.startDate }
-                return a.title < b.title
-            }
+        guard !sortedEvents.isEmpty else { return [] }
+        return sortedEvents.filter { dateStr >= $0.startDate && dateStr <= $0.endDate }
     }
 
     func yesterdayUnfinished(today: String? = nil) -> [TBTask] {
-        let todayStr = today ?? todayDateStr
-        if dismissedYesterdayDate == todayStr { return [] }
-        let yesterday = TBDateUtil.addingDays(todayStr, -1)
-        return tasks
-            .filter { !$0.isDone && $0.scheduledDates.contains(yesterday) && !$0.scheduledDates.contains(where: { $0 >= todayStr }) }
-            .sorted { $0.order < $1.order }
+        if today == nil || today == todayDateStr {
+            return cachedYesterdayUnfinished
+        }
+        return computeYesterdayUnfinished(todayStr: today!)
     }
 
     func upcomingItems(from today: String? = nil, horizonDays: Int = 60) -> [TBUpcomingItem] {
-        let base = today ?? todayDateStr
-        var result: [TBUpcomingItem] = []
-
-        for task in tasks {
-            guard let dl = task.deadline, !task.isDone else { continue }
-            let diff = TBDateUtil.daysBetween(base, dl)
-            if diff >= 0 && diff <= horizonDays {
-                result.append(TBUpcomingItem(
-                    id: "dl-\(task.id)",
-                    kind: .deadline(taskId: task.id),
-                    date: dl,
-                    endDate: dl,
-                    title: task.title,
-                    daysAway: diff
-                ))
-            }
+        if (today == nil || today == todayDateStr) && horizonDays == 60 {
+            return cachedUpcoming60
         }
-
-        for ev in events {
-            let diffEnd = TBDateUtil.daysBetween(base, ev.endDate)
-            let diffStart = TBDateUtil.daysBetween(base, ev.startDate)
-            if diffEnd >= 0 && diffStart <= horizonDays {
-                result.append(TBUpcomingItem(
-                    id: "ev-\(ev.id)",
-                    kind: .event(eventId: ev.id),
-                    date: ev.startDate,
-                    endDate: ev.endDate,
-                    title: ev.title,
-                    daysAway: max(0, diffStart)
-                ))
-            }
-        }
-
-        return result.sorted { a, b in
-            if a.date != b.date { return a.date < b.date }
-            return a.title < b.title
-        }
+        return computeUpcomingItems(base: today ?? todayDateStr, horizonDays: horizonDays)
     }
 
     func otherActiveTasks(excludingDate dateStr: String) -> [TBTask] {
@@ -398,24 +524,30 @@ class TBPlannerStore: ObservableObject {
     }
 
     func reorderBacklogTask(moving draggedId: String, toLabel targetLabel: String, relativeTo targetTaskId: String?, insertAfter: Bool) {
-        guard let draggedIdx = tasks.firstIndex(where: { $0.id == draggedId }) else { return }
+        var updatedTasks = tasks
+        guard let draggedIdx = updatedTasks.firstIndex(where: { $0.id == draggedId }) else { return }
         let cleanLabel = normalizedLabel(targetLabel)
-        tasks[draggedIdx].label = cleanLabel
+        updatedTasks[draggedIdx].label = cleanLabel
 
         guard let targetId = targetTaskId, targetId != draggedId else {
+            tasks = updatedTasks
             save()
             return
         }
 
-        let groupTasks = backlogTasks(forLabel: cleanLabel)
+        let groupTasks = updatedTasks
+            .filter { $0.scheduledDates.isEmpty && !$0.isDone && $0.label == cleanLabel }
+            .sorted { $0.order < $1.order }
         var ids = groupTasks.map(\.id)
         guard let fromIdx = ids.firstIndex(of: draggedId),
               ids.contains(targetId) else {
+            tasks = updatedTasks
             save()
             return
         }
         ids.remove(at: fromIdx)
         guard var toIdx = ids.firstIndex(of: targetId) else {
+            tasks = updatedTasks
             save()
             return
         }
@@ -424,12 +556,13 @@ class TBPlannerStore: ObservableObject {
 
         let existingOrders = groupTasks.map(\.order).sorted()
         let hasUniqueOrders = Set(existingOrders).count == ids.count
-        let fallbackBase = (tasks.map(\.order).max() ?? 0) + 1
+        let fallbackBase = (updatedTasks.map(\.order).max() ?? 0) + 1
         for (i, id) in ids.enumerated() {
-            if let tIdx = tasks.firstIndex(where: { $0.id == id }) {
-                tasks[tIdx].order = hasUniqueOrders ? existingOrders[i] : (fallbackBase + i)
+            if let tIdx = updatedTasks.firstIndex(where: { $0.id == id }) {
+                updatedTasks[tIdx].order = hasUniqueOrders ? existingOrders[i] : (fallbackBase + i)
             }
         }
+        tasks = updatedTasks
         save()
     }
 
@@ -546,11 +679,13 @@ class TBPlannerStore: ObservableObject {
         let existingOrders = undone.map(\.order).sorted()
         let hasUniqueOrders = Set(existingOrders).count == ids.count
         let fallbackBase = (tasks.map(\.order).max() ?? 0) + 1
+        var updatedTasks = tasks
         for (i, id) in ids.enumerated() {
-            if let taskIdx = tasks.firstIndex(where: { $0.id == id }) {
-                tasks[taskIdx].order = hasUniqueOrders ? existingOrders[i] : (fallbackBase + i)
+            if let taskIdx = updatedTasks.firstIndex(where: { $0.id == id }) {
+                updatedTasks[taskIdx].order = hasUniqueOrders ? existingOrders[i] : (fallbackBase + i)
             }
         }
+        tasks = updatedTasks
         save()
     }
 

@@ -24,7 +24,7 @@ A three-pane native macOS window (`min 980×600`) designed for daily execution a
   - 60-day **Upcoming** list of deadlines and multi-day events; click any item to jump to that date.
 - **Center Monthly Calendar**:
   - Minimalist, border-only chips on clean day cells: amber for active TODOs, red for `Due` deadlines, green for completed items, and blue (without a checkbox) for events.
-  - Direct 1-click completion checkboxes inside calendar day cells.
+  - Direct 1-click completion checkboxes and a hover floating `+` quick-add button inside calendar day cells.
   - Full drag-and-drop across Pending, calendar dates, deadlines, and multi-day events, plus cross-day hover highlighting for multi-day items.
 - **Right Inspector (`Schedule` & `Focus Log`)**:
   - Clean, divider-separated daily **Schedule** displaying standalone deadlines, events, and drag-reorderable tasks.
@@ -40,13 +40,18 @@ A three-pane native macOS window (`min 980×600`) designed for daily execution a
 - Starts and stops automatically with focus sessions (or set to **Off**).
 
 ### 5. Plain-Text Local Persistence (`~/.tomatobar/`)
-All planner data and focus logs are stored locally as human- and AI-readable plain-text files:
+All planner data and focus logs are stored locally as human- and AI-readable plain-text files using background coalesced atomic writes (flushed cleanly on quit):
 - `planner.json`: Tasks (title, scheduled dates, deadline, label, link, note, completion status), custom label order, and multi-day events.
-- `sessions.jsonl` & `sessions.csv`: Completed and aborted focus/rest sessions with task attribution.
-- `daily_summary.json`: Daily aggregated totals and per-task breakdowns.
-- `events.jsonl`: Raw timer state machine transition log.
+- `sessions.jsonl` & `sessions.csv`: Completed and aborted focus/rest sessions with task attribution (preserved permanently).
+- `daily_summary.json`: Daily aggregated totals and per-task breakdowns (preserved permanently).
+- `events.jsonl`: Raw timer state machine transition log (automatically trimmed at startup when over 512 KB to keep disk usage bounded).
 
 Set the `TOMATOBAR_DATA_DIR` environment variable to point TomatoBar to an isolated directory when testing.
+
+### 6. Engineering & Footprint
+- **Lightweight App Bundle (~4.4 MB)**: Built-in sound effects use 16-bit Apple Lossless (`.caf`) compression, and Release builds apply `-dead_strip` and local symbol stripping while excluding legacy macOS 10.14 login-item archives (macOS 13+ uses `SMAppService`).
+- **Low Memory Footprint (~23 MB idle)**: Lazy Popover, `AVAudioPlayer`, and `DictionaryServices` initialization (retaining only the target bilingual dictionary), idle audio buffer release with offline playback-position resume, and full SwiftUI/CoreAnimation teardown whenever the Planner window closes.
+- **Smooth UI & `O(1)` Queries**: Decoupled 1 Hz `TBTimerTicker` leaf views, cell-local hover state on the monthly calendar grid, cached calendar grids and link checks, and `O(1)` in-memory date, task, and session indexes.
 
 ## Requirements & Building from Source
 
@@ -60,7 +65,8 @@ cd TomatoBar
 # Build release binary only (does not modify /Applications)
 swift build -c release
 
-# Build, bundle, ad-hoc codesign, and install to /Applications/TomatoBar.app
+# Build, strip, ad-hoc codesign, and install to /Applications/TomatoBar.app
+# Pass --keep-local to also retain ./TomatoBar.app in the repo directory
 ./build-app.sh
 open -a /Applications/TomatoBar.app
 ```
