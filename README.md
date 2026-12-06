@@ -1,33 +1,68 @@
-# TomatoBar (Custom Edition)
+# TomatoBar
 
-Custom build of [ivoronin/TomatoBar](https://github.com/ivoronin/TomatoBar) located at `/Users/zyang99/Documents/Build/TomatoBar`.
+A native macOS menu bar Pomodoro timer, monthly task planner, focus audio player, and plain-text session logger. Built for macOS 13+ as a custom edition of [ivoronin/TomatoBar](https://github.com/ivoronin/TomatoBar).
 
-## Custom Features
+## Features
 
-1. **30-Minute Default + Overtime Count-Up (Manual Break Start)**
-   - Defaults to a 30-minute work countdown (`workIntervalLength = 30`).
-   - When the countdown reaches `00:00`, it chimes once and automatically switches to **overtime count-up** (`+00:01`, `+00:02`, ...) in the macOS menu bar while keeping your background audio playing.
-   - Only transitions to the break timer when you actively click **开始休息 (Start Break)** (or trigger the shortcut / notification action). A separate **停止 (Stop)** button lets you end and return to idle at any time.
+### 1. Pomodoro Timer & Overtime Count-Up
+- **Customizable Intervals**: Defaults to 30-minute focus, 5-minute short rest, and 15-minute long rest (4 intervals per set), all adjustable in the **Timer** tab.
+- **Overtime Count-Up**: When a focus countdown reaches `00:00`, TomatoBar chimes once and continues counting up in overtime (`+00:01`, `+00:02`, ...) while keeping your focus audio playing until you start a break or stop to idle.
+- **Workflow Controls**: Configurable **Continue counting in overtime**, **Abort focus on screen lock**, **Stop after break**, **Show timer in menu bar**, **Launch at login**, global keyboard shortcuts (**Shortcut** for timer start/stop and **Open Planner**), and `tomatobar://` URL scheme support.
 
-2. **Built-in Focus Audio (`声音` Tab)**
-   - **1. Brown Noise (Default)**: Warm, seamless stereo Brown Noise synthesized in-memory (or optionally load your own local `.mp3`/`.wav`/`.m4a` file via `选择文件...`).
-   - **2. Lofi Hip Hop Radio**: Live online stream (`Lofi Hip Hop Radio` via Zeno.FM with automatic fallback to `FluxFM Chillhop`).
-   - Automatically starts when a work session begins and stops when entering break or idle.
+### 2. Menu Bar Popover (`Today` | `Calendar` | `Timer` | `Stats` | `Settings`)
+- **Active Task Picker**: Switch between `Free Focus` and any active scheduled or pending task directly from the popover header, or open the full Planner window with **Planner** (`⌘D`).
+- **Today**: Check off today's tasks, set the active focus task, drag to reorder, quick-add tasks, inline rename, and triage unfinished tasks carried over from yesterday.
+- **Calendar**: Pure read-only monthly calendar for quick date and weekday lookup, featuring centered `< Month Year >` controls and a **Today** button.
+- **Stats**: Live today focus total, per-task breakdown bars, recent daily history, and quick **Copy Path** / **Open Folder** actions for `~/.tomatobar/`.
 
-3. **Daily Cumulative Stats & AI-Friendly Data Persistence (`统计` Tab)**
-   - Displays **今日专注 (Today's cumulative focus time & session count)** directly in the popover header and a 7-day breakdown in the **统计 (Stats)** tab.
-   - Saves all completed work and rest sessions automatically to `~/.tomatobar/`:
-     - `~/.tomatobar/sessions.jsonl` (JSON Lines, one object per session)
-     - `~/.tomatobar/sessions.csv` (CSV table with headers)
-     - `~/.tomatobar/daily_summary.json` (Daily aggregated metrics)
-     - `~/.tomatobar/events.jsonl` (Raw state machine transition events)
+### 3. Monthly Planner Window
+A three-pane native macOS window (`min 980×600`) designed for daily execution and monthly visibility:
+- **Left Sidebar (`Pending` & `Upcoming`)**:
+  - Unscheduled tasks grouped under collapsible, drag-reorderable custom labels with per-label `+` quick add and label management.
+  - 60-day **Upcoming** list of deadlines and multi-day events; click any item to jump to that date.
+- **Center Monthly Calendar**:
+  - Minimalist, border-only chips on clean day cells: amber for active TODOs, red for `Due` deadlines, green for completed items, and blue (without a checkbox) for events.
+  - Direct 1-click completion checkboxes inside calendar day cells.
+  - Full drag-and-drop across Pending, calendar dates, deadlines, and multi-day events, plus cross-day hover highlighting for multi-day items.
+- **Right Inspector (`Schedule` & `Focus Log`)**:
+  - Clean, divider-separated daily **Schedule** displaying standalone deadlines, events, and drag-reorderable tasks.
+  - **Focus Log** with per-task duration bars and individual session history supporting retroactive task re-attribution.
+- **Fast Editing & Task Properties**:
+  - Instant single-click inline rename on item titles with click-outside commit.
+  - Double-click any row to open the full editor with **Label**, multi-date schedule, **Deadline**, **Link**, and multiline **Note** fields.
+  - Keyboard shortcuts: `⌘N` (new task/event), `⌘[` / `⌘]` (previous/next month), `⌘T` (jump to today).
 
-## Building from Command Line
+### 4. Built-in Focus Audio
+- **Academic Brown Noise (Default)**: Real-time synthesized stereo Brownian noise with warm dual-stage low-pass shaping, or load your own local `.mp3` / `.wav` / `.m4a` file.
+- **Lofi Radio**: Supports either **Apple Music** (plays and pauses your Lofi Girl playlist via AppleScript) or **Offline** local tracks stored in `~/.tomatobar/lofi/`.
+- Starts and stops automatically with focus sessions (or set to **Off**).
 
-No full Xcode.app installation is required (builds directly with macOS Command Line Tools / SwiftPM):
+### 5. Plain-Text Local Persistence (`~/.tomatobar/`)
+All planner data and focus logs are stored locally as human- and AI-readable plain-text files:
+- `planner.json`: Tasks (title, scheduled dates, deadline, label, link, note, completion status), custom label order, and multi-day events.
+- `sessions.jsonl` & `sessions.csv`: Completed and aborted focus/rest sessions with task attribution.
+- `daily_summary.json`: Daily aggregated totals and per-task breakdowns.
+- `events.jsonl`: Raw timer state machine transition log.
+
+Set the `TOMATOBAR_DATA_DIR` environment variable to point TomatoBar to an isolated directory when testing.
+
+## Requirements & Building from Source
+
+- **macOS 13.0+**
+- **Xcode Command Line Tools** (Swift 5.9+; no full `Xcode.app` installation required)
 
 ```bash
-cd /Users/zyang99/Documents/Build/TomatoBar
+git clone https://github.com/YangBarry/TomatoBar.git
+cd TomatoBar
+
+# Build release binary only (does not modify /Applications)
+swift build -c release
+
+# Build, bundle, ad-hoc codesign, and install to /Applications/TomatoBar.app
 ./build-app.sh
-open TomatoBar.app
+open -a /Applications/TomatoBar.app
 ```
+
+## Credits
+
+Built on top of [ivoronin/TomatoBar](https://github.com/ivoronin/TomatoBar).
