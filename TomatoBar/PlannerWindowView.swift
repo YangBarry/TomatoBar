@@ -415,6 +415,7 @@ struct TBPlannerWindowView: View {
     @State private var displayMonth: Int
     @State private var selectedDate: String
     @State private var lastTodayDate: String
+    @State private var hoveredDate: String? = nil
     @State private var hoveredTaskId: String? = nil
     @State private var hoveredEventId: String? = nil
     @State private var activeModal: TBPlannerModalMode? = nil
@@ -466,6 +467,7 @@ struct TBPlannerWindowView: View {
                     year: displayYear,
                     month: displayMonth,
                     selectedDate: selectedDate,
+                    hoveredDate: $hoveredDate,
                     hoveredTaskId: $hoveredTaskId,
                     hoveredEventId: $hoveredEventId,
                     linkedHighlightDates: linkedHighlightDates,
@@ -474,6 +476,10 @@ struct TBPlannerWindowView: View {
                     log: log,
                     onSelectDate: { dateStr in
                         selectAndRevealDate(dateStr)
+                    },
+                    onOpenCreateForDate: { cellDate in
+                        selectedDate = cellDate
+                        openModal(.create(defaultDate: cellDate))
                     },
                     onOpenEditTask: { task, cellDate in
                         selectedDate = cellDate
@@ -528,6 +534,7 @@ struct TBPlannerWindowView: View {
 
     private func openModal(_ mode: TBPlannerModalMode) {
         inlineEdit = nil
+        hoveredDate = nil
         hoveredTaskId = nil
         hoveredEventId = nil
         activeModal = mode
@@ -1688,6 +1695,7 @@ private struct PlannerCalendarGridView: View {
     let year: Int
     let month: Int
     let selectedDate: String
+    @Binding var hoveredDate: String?
     @Binding var hoveredTaskId: String?
     @Binding var hoveredEventId: String?
     let linkedHighlightDates: Set<String>
@@ -1695,6 +1703,7 @@ private struct PlannerCalendarGridView: View {
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     let onSelectDate: (String) -> Void
+    let onOpenCreateForDate: (String) -> Void
     let onOpenEditTask: (TBTask, String) -> Void
     let onOpenEditEvent: (TBEventAnchor, String) -> Void
     let onMovedToDate: (String) -> Void
@@ -1734,13 +1743,16 @@ private struct PlannerCalendarGridView: View {
                                 cell: cell,
                                 isToday: cell.dateStr == planner.todayDateStr,
                                 isSelected: cell.dateStr == selectedDate,
+                                isHovered: hoveredDate == cell.dateStr,
                                 isLinkedDay: linkedHighlightDates.contains(cell.dateStr),
+                                hoveredDate: $hoveredDate,
                                 hoveredTaskId: $hoveredTaskId,
                                 hoveredEventId: $hoveredEventId,
                                 timer: timer,
                                 planner: planner,
                                 log: log,
                                 onSelectDate: { onSelectDate(cell.dateStr) },
+                                onCreateTodo: { onOpenCreateForDate(cell.dateStr) },
                                 onOpenEditTask: { task in onOpenEditTask(task, cell.dateStr) },
                                 onOpenEditEvent: { ev in onOpenEditEvent(ev, cell.dateStr) },
                                 onMovedHere: { onMovedToDate(cell.dateStr) }
@@ -1760,15 +1772,18 @@ private struct PlannerCalendarGridView: View {
         }
         .onHover { over in
             if !over {
+                hoveredDate = nil
                 hoveredTaskId = nil
                 hoveredEventId = nil
             }
         }
         .onChange(of: year) { _ in
+            hoveredDate = nil
             hoveredTaskId = nil
             hoveredEventId = nil
         }
         .onChange(of: month) { _ in
+            hoveredDate = nil
             hoveredTaskId = nil
             hoveredEventId = nil
         }
@@ -1781,19 +1796,27 @@ private struct PlannerCalendarDayCellView: View {
     let cell: TBMonthCell
     let isToday: Bool
     let isSelected: Bool
+    let isHovered: Bool
     let isLinkedDay: Bool
+    @Binding var hoveredDate: String?
     @Binding var hoveredTaskId: String?
     @Binding var hoveredEventId: String?
     @ObservedObject var timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
     @ObservedObject var log: TBLogger
     let onSelectDate: () -> Void
+    let onCreateTodo: () -> Void
     let onOpenEditTask: (TBTask) -> Void
     let onOpenEditEvent: (TBEventAnchor) -> Void
     let onMovedHere: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isDropTargeted = false
+    @State private var isAddButtonHovered = false
+
+    private var showFloatingAdd: Bool {
+        isHovered && !isDropTargeted
+    }
 
     var body: some View {
         let dayTasks = planner.tasksForDate(cell.dateStr)
@@ -1830,6 +1853,8 @@ private struct PlannerCalendarDayCellView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                         .allowsTightening(true)
+                        .opacity(showFloatingAdd ? 0 : 1)
+                        .animation(.easeOut(duration: 0.12), value: showFloatingAdd)
                 }
             }
             .frame(height: 24)
@@ -1882,6 +1907,66 @@ private struct PlannerCalendarDayCellView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             onSelectDate()
+        }
+        .overlay(alignment: .topTrailing) {
+            if showFloatingAdd {
+                Button {
+                    isAddButtonHovered = false
+                    onCreateTodo()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(isAddButtonHovered ? .white : .primary)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            Circle()
+                                .fill(
+                                    isAddButtonHovered
+                                        ? Color.red
+                                        : (colorScheme == .dark
+                                            ? Color(NSColor.controlBackgroundColor)
+                                            : Color(NSColor.windowBackgroundColor))
+                                )
+                        )
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    isAddButtonHovered
+                                        ? Color.red
+                                        : Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14),
+                                    lineWidth: 1
+                                )
+                        )
+                        .shadow(
+                            color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.14),
+                            radius: 2.5,
+                            x: 0,
+                            y: 1
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isAddButtonHovered = $0 }
+                .help("New To-Do for \(TBDateUtil.shortDisplay(cell.dateStr))")
+                .accessibilityLabel("New To-Do for \(TBDateUtil.shortDisplay(cell.dateStr))")
+                .padding(.top, 7)
+                .padding(.trailing, 5)
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: showFloatingAdd)
+        .animation(.easeOut(duration: 0.10), value: isAddButtonHovered)
+        .onHover { over in
+            if over {
+                hoveredDate = cell.dateStr
+            } else if hoveredDate == cell.dateStr {
+                hoveredDate = nil
+            }
+        }
+        .onChange(of: isHovered) { hovering in
+            if !hovering {
+                isAddButtonHovered = false
+            }
         }
         .onDrop(of: [.plainText], delegate: CalendarCellDropDelegate(
             targetDate: cell.dateStr,
