@@ -20,6 +20,17 @@ enum BackgroundAudioMode: String, CaseIterable, Identifiable {
             return "Off"
         }
     }
+
+    var next: BackgroundAudioMode {
+        switch self {
+        case .none:
+            return .lofiRadio
+        case .lofiRadio:
+            return .brownNoise
+        case .brownNoise:
+            return .none
+        }
+    }
 }
 
 enum LofiSourceMode: String, CaseIterable, Identifiable {
@@ -243,14 +254,23 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var lastOutputDeviceID: AudioDeviceID = 0
     private var lastOutputWasHeadphones: Bool = false
     private var pendingHeadphoneResumeWorkItems: [DispatchWorkItem] = []
+    private var pendingAudioModeSwitchWork: DispatchWorkItem?
+    private var isCyclingAudioMode: Bool = false
 
     @Published var isBackgroundAudioActive: Bool = false
     @Published var lofiStatusText: String = ""
 
     @AppStorage("backgroundAudioMode") var audioModeRaw: String = BackgroundAudioMode.brownNoise.rawValue {
+        willSet {
+            if newValue != audioModeRaw {
+                objectWillChange.send()
+            }
+        }
         didSet {
+            guard oldValue != audioModeRaw else { return }
+            let previousMode = BackgroundAudioMode(rawValue: oldValue)
             if isBackgroundAudioActive {
-                restartBackgroundAudio()
+                restartBackgroundAudio(from: previousMode, debounceLofiStart: isCyclingAudioMode)
             } else {
                 updateLofiStatusLabel()
             }
@@ -270,6 +290,16 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var audioMode: BackgroundAudioMode {
         get { BackgroundAudioMode(rawValue: audioModeRaw) ?? .brownNoise }
         set { audioModeRaw = newValue.rawValue }
+    }
+
+    func cycleAudioMode() {
+        isCyclingAudioMode = true
+        audioMode = audioMode.next
+        isCyclingAudioMode = false
+    }
+
+    func setAudioMode(_ mode: BackgroundAudioMode) {
+        audioMode = mode
     }
 
     var lofiSource: LofiSourceMode {
@@ -352,6 +382,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     deinit {
         pendingAppleMusicVolumeWork?.cancel()
+        pendingAudioModeSwitchWork?.cancel()
         teardownAudioOutputMonitoring()
     }
 
@@ -522,6 +553,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func stopBackgroundAudio() {
         isBackgroundAudioActive = false
+        pendingAudioModeSwitchWork?.cancel()
+        pendingAudioModeSwitchWork = nil
         cancelPendingHeadphoneResumes()
         stopBrownNoise()
         stopAllLofi()
@@ -532,11 +565,30 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         pauseAppleMusic()
     }
 
-    private func restartBackgroundAudio() {
+    private func restartBackgroundAudio(from previousMode: BackgroundAudioMode? = nil, debounceLofiStart: Bool = false) {
+        let hadPendingLofiStart = pendingAudioModeSwitchWork != nil
+        pendingAudioModeSwitchWork?.cancel()
+        pendingAudioModeSwitchWork = nil
         cancelPendingHeadphoneResumes()
         stopBrownNoise()
-        stopAllLofi()
-        if isBackgroundAudioActive {
+        if (previousMode == nil || previousMode == .lofiRadio) && !hadPendingLofiStart {
+            stopAllLofi()
+        } else {
+            pauseOfflineLofi()
+        }
+        guard isBackgroundAudioActive else { return }
+        if debounceLofiStart && audioMode == .lofiRadio && lofiSource == .appleMusic {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.pendingAudioModeSwitchWork = nil
+                guard self.isBackgroundAudioActive,
+                      self.audioMode == .lofiRadio,
+                      self.lofiSource == .appleMusic else { return }
+                self.startBackgroundAudio()
+            }
+            pendingAudioModeSwitchWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        } else {
             startBackgroundAudio()
         }
     }
@@ -812,6 +864,11 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             if let appleScript = NSAppleScript(source: script) {
                 let result = appleScript.executeAndReturnError(&errorDict)
                 DispatchQueue.main.async {
+                    guard self.isBackgroundAudioActive,
+                          self.audioMode == .lofiRadio,
+                          self.lofiSource == .appleMusic else {
+                        return
+                    }
                     if errorDict != nil {
                         self.openAppleMusicLofiPlaylist()
                     } else if let str = result.stringValue, str == "played" {

@@ -1445,6 +1445,7 @@ private struct PopoverTodaySummaryRow: View {
     @ObservedObject var player: TBPlayer
     let nav: TBPopoverNavigation
     @ObservedObject var log: TBLogger
+    @State private var isAudioPillHovered = false
 
     private var liveTodayWorkSeconds: Int {
         log.todayWorkSeconds + (timer.currentState == .work ? ticker.currentElapsedSeconds : 0)
@@ -1459,18 +1460,34 @@ private struct PopoverTodaySummaryRow: View {
                 .lineLimit(1)
             Spacer(minLength: 2)
             Button {
-                nav.openSettings(scrollTo: "settings-audio")
+                player.cycleAudioMode()
             } label: {
                 Text(player.audioMode.displayName)
                     .font(.caption2)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.14))
+                    .background(Color.secondary.opacity(isAudioPillHovered ? 0.24 : 0.14))
                     .cornerRadius(4)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
-            .help("Switch background audio")
+            .contentShape(Rectangle())
+            .onHover { isAudioPillHovered = $0 }
+            .help("Click to switch background audio (next: \(player.audioMode.next.displayName))")
+            .contextMenu {
+                ForEach(BackgroundAudioMode.allCases) { mode in
+                    Button {
+                        player.setAudioMode(mode)
+                    } label: {
+                        Text(player.audioMode == mode ? "✓ \(mode.displayName)" : mode.displayName)
+                    }
+                }
+                Divider()
+                Button("Audio Settings...") {
+                    nav.openSettings(scrollTo: "settings-audio")
+                }
+            }
             Button {
                 TBStatusItem.shared?.showPlannerWindow()
             } label: {
