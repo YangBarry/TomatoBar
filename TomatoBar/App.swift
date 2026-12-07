@@ -1,6 +1,7 @@
 import AppKit
-import SwiftUI
+import KeyboardShortcuts
 import LaunchAtLogin
+import SwiftUI
 
 extension NSImage.Name {
     static let idle = Self("BarIconIdle")
@@ -39,6 +40,8 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var popover = NSPopover()
     private var statusBarItem: NSStatusItem?
     private var plannerWindow: NSWindow?
+    private var editShortcutMonitor: Any?
+    private let editValidationItem = NSMenuItem()
     private var lastDisplayedTitle: String? = "__unset__"
     private var iconCache: [NSImage.Name: NSImage] = [:]
     public let timer = TBTimer()
@@ -52,6 +55,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_: Notification) {
         setupMainMenu()
+        installEditShortcutMonitor()
 
         popover.behavior = .transient
 
@@ -64,6 +68,10 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_: Notification) {
+        if let monitor = editShortcutMonitor {
+            NSEvent.removeMonitor(monitor)
+            editShortcutMonitor = nil
+        }
         plannerStore.flushPendingSave()
         logger.flush()
     }
@@ -85,31 +93,123 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit TomatoBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let appMenuItem = NSMenuItem(title: "TomatoBar", action: nil, keyEquivalent: "")
+        let appMenu = NSMenu(title: "TomatoBar")
+        appMenu.addItem(
+            withTitle: "Quit TomatoBar",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        let editMenuItem = NSMenuItem()
+        let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let redoItem = editMenu.addItem(
+            withTitle: "Redo",
+            action: Selector(("redo:")),
+            keyEquivalent: "z"
+        )
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pastePlainItem = editMenu.addItem(
+            withTitle: "Paste and Match Style",
+            action: #selector(NSTextView.pasteAsPlainText(_:)),
+            keyEquivalent: "v"
+        )
+        pastePlainItem.keyEquivalentModifierMask = [.command, .option, .shift]
+        editMenu.addItem(withTitle: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: "")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        let windowMenuItem = NSMenuItem()
+        let windowMenuItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
         let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(
+            withTitle: "Close Window",
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
         NSApp.mainMenu = mainMenu
+    }
+
+    /// Direct responder-chain dispatch for Cmd+C/V/X/A/Z so copy/paste keeps working
+    /// in LSUIElement popovers and sheets even when mainMenu routing fails.
+    private func installEditShortcutMonitor() {
+        guard editShortcutMonitor == nil else { return }
+        editShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleEditShortcut(event) == true ? nil : event
+        }
+    }
+
+    private func handleEditShortcut(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard mods.contains(.command),
+              let action = editAction(for: mods, event: event),
+              let text = (event.window ?? NSApp.keyWindow)?.firstResponder as? NSText,
+              !((text.delegate as AnyObject?) is KeyboardShortcuts.RecorderCocoa) else {
+            return false
+        }
+
+        let requiresEditable = action != #selector(NSText.copy(_:)) && action != #selector(NSText.selectAll(_:))
+        guard !requiresEditable || text.isEditable else { return false }
+
+        if dispatchEditAction(action, from: text) {
+            return true
+        }
+        if action == #selector(NSTextView.pasteAsPlainText(_:)) {
+            return dispatchEditAction(#selector(NSText.paste(_:)), from: text)
+        }
+        return false
+    }
+
+    private func editAction(for mods: NSEvent.ModifierFlags, event: NSEvent) -> Selector? {
+        let key: String
+        if let chars = event.charactersIgnoringModifiers?.lowercased(),
+           chars.count == 1, chars.first?.isASCII == true {
+            key = chars
+        } else {
+            switch event.keyCode {
+            case 0: key = "a"
+            case 6: key = "z"
+            case 7: key = "x"
+            case 8: key = "c"
+            case 9: key = "v"
+            default: return nil
+            }
+        }
+        switch (mods, key) {
+        case (.command, "c"): return #selector(NSText.copy(_:))
+        case (.command, "v"): return #selector(NSText.paste(_:))
+        case ([.command, .option, .shift], "v"): return #selector(NSTextView.pasteAsPlainText(_:))
+        case (.command, "x"): return #selector(NSText.cut(_:))
+        case (.command, "a"): return #selector(NSText.selectAll(_:))
+        case (.command, "z"): return Selector(("undo:"))
+        case ([.command, .shift], "z"): return Selector(("redo:"))
+        default: return nil
+        }
+    }
+
+    private func dispatchEditAction(_ action: Selector, from start: NSResponder) -> Bool {
+        var current: NSResponder? = start
+        while let target = current {
+            if target.responds(to: action) {
+                editValidationItem.action = action
+                let isValid = (target as? NSUserInterfaceValidations)?.validateUserInterfaceItem(editValidationItem)
+                    ?? (target as? NSMenuItemValidation)?.validateMenuItem(editValidationItem)
+                    ?? true
+                return isValid && NSApp.sendAction(action, to: target, from: nil)
+            }
+            current = target.nextResponder
+        }
+        return false
     }
 
     func setTitle(title: String?) {
