@@ -3,12 +3,14 @@ import UserNotifications
 
 enum TBNotification {
     enum Category: String {
-        case restStarted, restFinished, overtimeStarted, workAborted
+        case restStarted, restFinished, overtimeStarted, workAborted, musicWithoutFocus
     }
 
     enum Action: String {
-        case skipRest, startRest
+        case skipRest, startRest, startFocus, pauseMusic
     }
+
+    static let musicWithoutFocusIdentifier = "tomatobar.musicWithoutFocus"
 }
 
 typealias TBNotificationHandler = (TBNotification.Action) -> Void
@@ -47,6 +49,16 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
             title: NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start Break"),
             options: []
         )
+        let actionStartFocus = UNNotificationAction(
+            identifier: TBNotification.Action.startFocus.rawValue,
+            title: NSLocalizedString("TBPopoverView.start.label", value: "Start Focus", comment: "Start Focus"),
+            options: []
+        )
+        let actionPauseMusic = UNNotificationAction(
+            identifier: TBNotification.Action.pauseMusic.rawValue,
+            title: NSLocalizedString("TBTimer.musicWithoutFocus.pause.title", value: "Pause Music", comment: "Pause Music"),
+            options: []
+        )
 
         let restStartedCategory = UNNotificationCategory(
             identifier: TBNotification.Category.restStarted.rawValue,
@@ -68,17 +80,33 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
             actions: [],
             intentIdentifiers: []
         )
+        let musicWithoutFocusCategory = UNNotificationCategory(
+            identifier: TBNotification.Category.musicWithoutFocus.rawValue,
+            actions: [actionStartFocus, actionPauseMusic],
+            intentIdentifiers: []
+        )
 
         notificationCenter.setNotificationCategories([
             restStartedCategory,
             restFinishedCategory,
             overtimeStartedCategory,
-            workAbortedCategory
+            workAbortedCategory,
+            musicWithoutFocusCategory
         ])
     }
 
     func setActionHandler(handler: @escaping TBNotificationHandler) {
         self.handler = handler
+    }
+
+    func userNotificationCenter(_: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        if notification.request.content.sound != nil {
+            completionHandler([.banner, .list, .sound])
+        } else {
+            completionHandler([.banner, .list])
+        }
     }
 
     func userNotificationCenter(_: UNUserNotificationCenter,
@@ -89,18 +117,28 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
             DispatchQueue.main.async {
                 handler(action)
             }
+        } else if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+                  response.notification.request.content.categoryIdentifier == TBNotification.Category.musicWithoutFocus.rawValue {
+            DispatchQueue.main.async {
+                TBStatusItem.shared?.showPopover(nil)
+            }
         }
         completionHandler()
     }
 
-    func send(title: String, body: String, category: TBNotification.Category) {
+    func send(title: String,
+              body: String,
+              category: TBNotification.Category,
+              identifier: String = UUID().uuidString,
+              sound: UNNotificationSound? = nil) {
         guard let center = center else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.categoryIdentifier = category.rawValue
+        content.sound = sound
         let request = UNNotificationRequest(
-            identifier: UUID().uuidString,
+            identifier: identifier,
             content: content,
             trigger: nil
         )
@@ -109,5 +147,10 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
                 print("Error adding notification: \(error)")
             }
         }
+    }
+
+    func removeDelivered(identifiers: [String]) {
+        guard let center = center, !identifiers.isEmpty else { return }
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
 }

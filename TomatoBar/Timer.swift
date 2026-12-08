@@ -42,6 +42,12 @@ class TBTimer: ObservableObject {
     private var currentPlannedSeconds: Int = 0
     private var timer: DispatchSourceTimer?
 
+    // Non-focus Apple Music reminder state (initial + single 5-minute follow-up per non-focus segment)
+    private let musicReminderFollowUpDelay: TimeInterval = 5 * 60
+    private var musicReminderStage: Int = 0 // 0: none sent, 1: initial sent, 2: follow-up sent
+    private var lastMusicReminderAt: Date?
+    private var musicReminderFollowUpWork: DispatchWorkItem?
+
     @Published var currentState: TBStateMachineStates = .idle
     @Published var isOvertime: Bool = false
 
@@ -92,6 +98,9 @@ class TBTimer: ObservableObject {
             TBStatusItem.shared?.toggleLexiPopover()
         })
         notificationCenter.setActionHandler(handler: onNotificationAction)
+        player.onExternalAppleMusicStateChanged = { [weak self] state, becamePlaying, _ in
+            self?.handleExternalAppleMusicStateChange(state: state, becamePlaying: becamePlaying)
+        }
 
         let aem: NSAppleEventManager = NSAppleEventManager.shared()
         aem.setEventHandler(self,
@@ -299,10 +308,121 @@ class TBTimer: ObservableObject {
             if stateMachine.state == .work {
                 startRest()
             }
+        case .startFocus:
+            if stateMachine.state == .idle {
+                startStop()
+            } else if stateMachine.state == .rest {
+                skipRest()
+            }
+        case .pauseMusic:
+            if stateMachine.state != .work {
+                cancelMusicWithoutFocusReminder(resetStage: true, removeDelivered: true)
+                player.pauseAppleMusicExplicitly()
+            }
+        }
+    }
+
+    private func handleExternalAppleMusicStateChange(state: ExternalAppleMusicState, becamePlaying: Bool) {
+        guard stateMachine.state != .work else { return }
+        switch state {
+        case .playing:
+            guard becamePlaying else { return }
+            triggerInitialMusicWithoutFocusReminderIfNeeded()
+        case .paused, .stopped:
+            // Cancel any pending follow-up since playback stopped; if follow-up was not yet spent, allow re-triggering later.
+            let shouldReset = (musicReminderStage < 2)
+            cancelMusicWithoutFocusReminder(resetStage: shouldReset, removeDelivered: true)
+        case .unknown:
+            break
+        }
+    }
+
+    private func triggerInitialMusicWithoutFocusReminderIfNeeded() {
+        guard stateMachine.state != .work, musicReminderStage == 0 else { return }
+        musicReminderStage = 1
+        lastMusicReminderAt = Date()
+
+        let isRest = (stateMachine.state == .rest)
+        let title = isRest
+            ? NSLocalizedString("TBTimer.musicWithoutFocus.rest.title", value: "Music Playing · On Break", comment: "Music playing during break title")
+            : NSLocalizedString("TBTimer.musicWithoutFocus.idle.title", value: "Music Playing · Focus Not Started", comment: "Music playing while idle title")
+        let body = isRest
+            ? NSLocalizedString("TBTimer.musicWithoutFocus.rest.body", value: "Apple Music is playing during your break. Click Start Focus or Pause Music.", comment: "Music playing during break body")
+            : NSLocalizedString("TBTimer.musicWithoutFocus.idle.body", value: "Apple Music is playing with no focus session running. Click Start Focus or Pause Music.", comment: "Music playing while idle body")
+
+        notificationCenter.send(
+            title: title,
+            body: body,
+            category: .musicWithoutFocus,
+            identifier: TBNotification.musicWithoutFocusIdentifier,
+            sound: .default
+        )
+        scheduleMusicWithoutFocusFollowUp()
+    }
+
+    private func scheduleMusicWithoutFocusFollowUp() {
+        musicReminderFollowUpWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.musicReminderFollowUpWork = nil
+            guard self.stateMachine.state != .work, self.musicReminderStage == 1 else { return }
+            self.player.queryAppleMusicPlaybackState { [weak self] state in
+                guard let self = self,
+                      self.stateMachine.state != .work,
+                      self.musicReminderStage == 1 else {
+                    return
+                }
+                if state == .playing {
+                    self.musicReminderStage = 2
+                    self.lastMusicReminderAt = Date()
+                    self.notificationCenter.send(
+                        title: NSLocalizedString("TBTimer.musicWithoutFocus.followup.title", value: "Still Listening Without Focus", comment: "Music without focus follow-up title"),
+                        body: NSLocalizedString("TBTimer.musicWithoutFocus.followup.body", value: "Apple Music has been playing for 5 minutes with no focus timer running.", comment: "Music without focus follow-up body"),
+                        category: .musicWithoutFocus,
+                        identifier: TBNotification.musicWithoutFocusIdentifier,
+                        sound: .default
+                    )
+                } else if state == .paused || state == .stopped {
+                    self.musicReminderStage = 0
+                }
+            }
+        }
+        musicReminderFollowUpWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + musicReminderFollowUpDelay, execute: work)
+    }
+
+    private func cancelMusicWithoutFocusReminder(resetStage: Bool, removeDelivered: Bool) {
+        musicReminderFollowUpWork?.cancel()
+        musicReminderFollowUpWork = nil
+        if resetStage {
+            musicReminderStage = 0
+            lastMusicReminderAt = nil
+        }
+        if removeDelivered {
+            notificationCenter.removeDelivered(identifiers: [TBNotification.musicWithoutFocusIdentifier])
+        }
+    }
+
+    private func checkAppleMusicOnEnterIdle(from previousState: TBStateMachineStates) {
+        // Only check when transitioning from break into idle (catches music that resumed during a break).
+        guard previousState == .rest else { return }
+        if let lastAt = lastMusicReminderAt, Date().timeIntervalSince(lastAt) < 60 {
+            // A reminder just fired seconds ago; keep its 5-minute follow-up without double-notifying.
+            return
+        }
+        cancelMusicWithoutFocusReminder(resetStage: true, removeDelivered: false)
+        player.queryAppleMusicPlaybackState { [weak self] state in
+            guard let self = self,
+                  self.stateMachine.state == .idle,
+                  state == .playing else {
+                return
+            }
+            self.triggerInitialMusicWithoutFocusReminderIfNeeded()
         }
     }
 
     private func onWorkStart(context _: TBStateMachine.Context) {
+        cancelMusicWithoutFocusReminder(resetStage: true, removeDelivered: true)
         currentState = .work
         isOvertime = false
         sessionStartTime = Date()
@@ -424,7 +544,7 @@ class TBTimer: ObservableObject {
         ticker.reset()
     }
 
-    private func onIdleStart(context _: TBStateMachine.Context) {
+    private func onIdleStart(context ctx: TBStateMachine.Context) {
         currentState = .idle
         isOvertime = false
         sessionStartTime = nil
@@ -433,5 +553,6 @@ class TBTimer: ObservableObject {
         stopTimer()
         TBStatusItem.shared?.setIcon(name: .idle)
         consecutiveWorkIntervals = 0
+        checkAppleMusicOnEnterIdle(from: ctx.fromState)
     }
 }

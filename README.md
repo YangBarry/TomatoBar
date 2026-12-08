@@ -37,7 +37,8 @@ A three-pane native macOS window (`min 980×600`) designed for daily execution a
 ### 4. Built-in Focus Audio
 - **Academic Brown Noise (Default)**: Real-time synthesized stereo Brownian noise with warm dual-stage low-pass shaping, or load your own local `.mp3` / `.wav` / `.m4a` file.
 - **Lofi Radio**: Supports either **Apple Music** (plays and pauses your Lofi Girl playlist via AppleScript) or **Offline** local tracks stored in `~/.tomatobar/lofi/`.
-- Starts and stops automatically with focus sessions (or set to **Off**).
+- **Apple Music Focus Reminder**: Monitors Apple Music playback and sends an actionable notification (**Start Focus** / **Pause Music**) whenever music plays outside an active focus session, with one 5-minute follow-up if playback continues and an automatic check when a break ends.
+- Starts and stops automatically with focus sessions (or set to **Off**), and pauses cleanly on app exit.
 
 ### 5. Plain-Text Local Persistence & Multi-Device Sync (`~/.tomatobar/` or Custom Folder)
 All planner data and focus logs are stored as human- and AI-readable plain-text files using background coalesced atomic writes (flushed cleanly on quit), and can be pointed to any synced folder (such as Nutstore / iCloud Drive) under **Settings › General › Data Folder**:

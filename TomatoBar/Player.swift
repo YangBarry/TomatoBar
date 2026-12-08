@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreAudio
+import os
 import SwiftUI
 
 enum BackgroundAudioMode: String, CaseIterable, Identifiable {
@@ -38,6 +39,13 @@ enum LofiSourceMode: String, CaseIterable, Identifiable {
     case offline = "offline"
 
     var id: String { rawValue }
+}
+
+enum ExternalAppleMusicState: Equatable {
+    case unknown
+    case playing
+    case paused
+    case stopped
 }
 
 /// Real-time Academic Brown Noise DSP Synthesizer
@@ -236,8 +244,15 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     // Apple Music Official Lofi Girl Playlist URL
     public let appleMusicPlaylistURL = URL(string: "music://music.apple.com/us/playlist/lofi-girl-beats-to-relax-study-to/pl.bf7a3cbca49644d8a33f09c1285aef5c")!
     private let appleScriptQueue = DispatchQueue(label: "com.tomatobar.applescript", qos: .userInitiated)
+    private let appleMusicGenLock = OSAllocatedUnfairLock(initialState: UInt64(0))
     private var pendingAppleMusicVolumeWork: DispatchWorkItem?
+    private var pendingAppleMusicPlaylistPlayWork: DispatchWorkItem?
     private var lastSentAppleMusicVolume: Int = -1
+    private var hasManagedAppleMusicSession: Bool = false
+    private var lastManagedAppleMusicPauseAt: Date?
+    private var appleMusicPlayerInfoObserver: NSObjectProtocol?
+    private(set) var lastObservedAppleMusicState: ExternalAppleMusicState = .unknown
+    var onExternalAppleMusicStateChanged: ((_ state: ExternalAppleMusicState, _ becamePlaying: Bool, _ trackName: String?) -> Void)?
 
     // Offline Lofi playlist player
     public let lofiDirectoryURL: URL
@@ -378,12 +393,73 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
         reloadOfflineLofiPlaylist()
         setupAudioOutputMonitoring()
+        setupAppleMusicPlaybackMonitoring()
     }
 
     deinit {
         pendingAppleMusicVolumeWork?.cancel()
+        pendingAppleMusicPlaylistPlayWork?.cancel()
         pendingAudioModeSwitchWork?.cancel()
         teardownAudioOutputMonitoring()
+        teardownAppleMusicPlaybackMonitoring()
+    }
+
+    private func nextAppleMusicGeneration() -> UInt64 {
+        appleMusicGenLock.withLock { gen in
+            gen &+= 1
+            return gen
+        }
+    }
+
+    private func currentAppleMusicGeneration() -> UInt64 {
+        appleMusicGenLock.withLock { $0 }
+    }
+
+    private func setupAppleMusicPlaybackMonitoring() {
+        appleMusicPlayerInfoObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.Music.playerInfo"),
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleAppleMusicPlayerInfo(notification)
+        }
+    }
+
+    private func teardownAppleMusicPlaybackMonitoring() {
+        if let obs = appleMusicPlayerInfoObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            appleMusicPlayerInfoObserver = nil
+        }
+    }
+
+    private func handleAppleMusicPlayerInfo(_ notification: Notification) {
+        guard let rawState = (notification.userInfo?["Player State"] as? String)?.lowercased() else {
+            return
+        }
+        let newState: ExternalAppleMusicState
+        switch rawState {
+        case "playing":
+            newState = .playing
+        case "paused":
+            newState = .paused
+        case "stopped":
+            newState = .stopped
+        default:
+            return
+        }
+
+        if newState == .playing,
+           let lastPause = lastManagedAppleMusicPauseAt,
+           Date().timeIntervalSince(lastPause) < 1.5 {
+            return
+        }
+
+        let previousState = lastObservedAppleMusicState
+        lastObservedAppleMusicState = newState
+        let trackName = notification.userInfo?["Name"] as? String
+
+        let becamePlaying = (newState == .playing && previousState != .playing)
+        onExternalAppleMusicStateChanged?(newState, becamePlaying, trackName)
     }
 
     private static func loadAudioPlayer(name: String) -> AVAudioPlayer? {
@@ -551,18 +627,30 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func stopBackgroundAudio() {
+    func stopBackgroundAudio(synchronous: Bool = false) {
+        let shouldPauseAppleMusic = hasManagedAppleMusicSession
+            || (audioMode == .lofiRadio && lofiSource == .appleMusic)
         isBackgroundAudioActive = false
+        _ = nextAppleMusicGeneration()
         pendingAudioModeSwitchWork?.cancel()
         pendingAudioModeSwitchWork = nil
+        pendingAppleMusicVolumeWork?.cancel()
+        pendingAppleMusicVolumeWork = nil
+        pendingAppleMusicPlaylistPlayWork?.cancel()
+        pendingAppleMusicPlaylistPlayWork = nil
         cancelPendingHeadphoneResumes()
         stopBrownNoise()
-        stopAllLofi()
+        pauseOfflineLofi()
+        if shouldPauseAppleMusic {
+            pauseAppleMusic(synchronous: synchronous)
+        }
     }
 
-    private func stopAllLofi() {
+    private func stopAllLofi(forceAppleMusic: Bool = false) {
         pauseOfflineLofi()
-        pauseAppleMusic()
+        if forceAppleMusic || hasManagedAppleMusicSession || (audioMode == .lofiRadio && lofiSource == .appleMusic) {
+            pauseAppleMusic()
+        }
     }
 
     private func restartBackgroundAudio(from previousMode: BackgroundAudioMode? = nil, debounceLofiStart: Bool = false) {
@@ -572,7 +660,7 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         cancelPendingHeadphoneResumes()
         stopBrownNoise()
         if (previousMode == nil || previousMode == .lofiRadio) && !hadPendingLofiStart {
-            stopAllLofi()
+            stopAllLofi(forceAppleMusic: previousMode == .lofiRadio && lofiSource == .appleMusic)
         } else {
             pauseOfflineLofi()
         }
@@ -820,22 +908,61 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // MARK: - Apple Music Integration
 
-    func openAppleMusicLofiPlaylist() {
+    func openAppleMusicLofiPlaylist(forFocusGeneration focusGen: UInt64? = nil) {
+        pendingAppleMusicPlaylistPlayWork?.cancel()
+        pendingAppleMusicPlaylistPlayWork = nil
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
-        NSWorkspace.shared.open(appleMusicPlaylistURL, configuration: config) { _, _ in
-            self.runMusicAppleScript("""
-            delay 1.5
-            tell application "Music"
-                play
-            end tell
-            """)
+        NSWorkspace.shared.open(appleMusicPlaylistURL, configuration: config) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let gen = focusGen {
+                    guard self.currentAppleMusicGeneration() == gen,
+                          self.isBackgroundAudioActive,
+                          self.audioMode == .lofiRadio,
+                          self.lofiSource == .appleMusic else {
+                        return
+                    }
+                }
+                self.pendingAppleMusicPlaylistPlayWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    self.pendingAppleMusicPlaylistPlayWork = nil
+                    if let gen = focusGen {
+                        guard self.currentAppleMusicGeneration() == gen,
+                              self.isBackgroundAudioActive,
+                              self.audioMode == .lofiRadio,
+                              self.lofiSource == .appleMusic else {
+                            return
+                        }
+                    }
+                    self.appleScriptQueue.async { [weak self] in
+                        guard let self = self else { return }
+                        if let gen = focusGen, self.currentAppleMusicGeneration() != gen {
+                            return
+                        }
+                        var errorDict: NSDictionary?
+                        let script = NSAppleScript(source: """
+                        tell application "Music"
+                            play
+                        end tell
+                        """)
+                        script?.executeAndReturnError(&errorDict)
+                    }
+                }
+                self.pendingAppleMusicPlaylistPlayWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+            }
         }
     }
 
     private func startAppleMusicLofi() {
+        let gen = nextAppleMusicGeneration()
+        hasManagedAppleMusicSession = true
         pendingAppleMusicVolumeWork?.cancel()
         pendingAppleMusicVolumeWork = nil
+        pendingAppleMusicPlaylistPlayWork?.cancel()
+        pendingAppleMusicPlaylistPlayWork = nil
         let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
         lastSentAppleMusicVolume = volInt
         let script = """
@@ -859,18 +986,19 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         end tell
         """
         appleScriptQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentAppleMusicGeneration() == gen else { return }
             var errorDict: NSDictionary?
             if let appleScript = NSAppleScript(source: script) {
                 let result = appleScript.executeAndReturnError(&errorDict)
                 DispatchQueue.main.async {
-                    guard self.isBackgroundAudioActive,
+                    guard self.currentAppleMusicGeneration() == gen,
+                          self.isBackgroundAudioActive,
                           self.audioMode == .lofiRadio,
                           self.lofiSource == .appleMusic else {
                         return
                     }
                     if errorDict != nil {
-                        self.openAppleMusicLofiPlaylist()
+                        self.openAppleMusicLofiPlaylist(forFocusGeneration: gen)
                     } else if let str = result.stringValue, str == "played" {
                         self.lofiStatusText = "Apple Music: Playing Lofi Girl"
                     }
@@ -885,6 +1013,8 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
               Self.isHeadphoneOutputDevice(Self.currentDefaultOutputDeviceID()) else {
             return
         }
+        let gen = currentAppleMusicGeneration()
+        hasManagedAppleMusicSession = true
         let volInt = max(0, min(100, Int((min(musicVolume, 1.0) * 100.0).rounded())))
         let script = """
         if application "Music" is running then
@@ -903,13 +1033,14 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         return "not_running"
         """
         appleScriptQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentAppleMusicGeneration() == gen else { return }
             var errorDict: NSDictionary?
             if let appleScript = NSAppleScript(source: script) {
                 let result = appleScript.executeAndReturnError(&errorDict)
                 if let str = result.stringValue, str == "stopped" || str == "not_running" {
                     DispatchQueue.main.async {
-                        if self.isBackgroundAudioActive &&
+                        if self.currentAppleMusicGeneration() == gen &&
+                           self.isBackgroundAudioActive &&
                            self.audioMode == .lofiRadio &&
                            self.lofiSource == .appleMusic &&
                            Self.isHeadphoneOutputDevice(Self.currentDefaultOutputDeviceID()) {
@@ -921,19 +1052,85 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    private func pauseAppleMusic() {
+    func pauseAppleMusicExplicitly() {
+        pauseAppleMusic(synchronous: false)
+    }
+
+    private func pauseAppleMusic(synchronous: Bool = false) {
+        _ = nextAppleMusicGeneration()
+        hasManagedAppleMusicSession = false
         pendingAppleMusicVolumeWork?.cancel()
         pendingAppleMusicVolumeWork = nil
+        pendingAppleMusicPlaylistPlayWork?.cancel()
+        pendingAppleMusicPlaylistPlayWork = nil
         lastSentAppleMusicVolume = -1
-        runMusicAppleScript("""
+        lastManagedAppleMusicPauseAt = Date()
+        if lastObservedAppleMusicState != .stopped {
+            lastObservedAppleMusicState = .paused
+        }
+        let source = """
         if application "Music" is running then
-            tell application "Music"
-                if player state is playing then
+            with timeout of 1 seconds
+                tell application "Music"
                     pause
-                end if
-            end tell
+                end tell
+            end timeout
         end if
-        """)
+        """
+        if synchronous {
+            appleScriptQueue.sync {
+                var errorDict: NSDictionary?
+                let script = NSAppleScript(source: source)
+                script?.executeAndReturnError(&errorDict)
+            }
+        } else {
+            runMusicAppleScript(source)
+        }
+    }
+
+    func queryAppleMusicPlaybackState(completion: @escaping (ExternalAppleMusicState) -> Void) {
+        let source = """
+        if application "Music" is running then
+            with timeout of 2 seconds
+                tell application "Music"
+                    if player state is playing then
+                        return "playing"
+                    else if player state is paused then
+                        return "paused"
+                    else
+                        return "stopped"
+                    end if
+                end tell
+            end timeout
+        end if
+        return "not_running"
+        """
+        appleScriptQueue.async { [weak self] in
+            var errorDict: NSDictionary?
+            let state: ExternalAppleMusicState
+            if let appleScript = NSAppleScript(source: source),
+               let raw = appleScript.executeAndReturnError(&errorDict).stringValue?.lowercased(),
+               errorDict == nil {
+                switch raw {
+                case "playing":
+                    state = .playing
+                case "paused":
+                    state = .paused
+                case "stopped", "not_running":
+                    state = .stopped
+                default:
+                    state = .unknown
+                }
+            } else {
+                state = .unknown
+            }
+            DispatchQueue.main.async {
+                if state != .unknown {
+                    self?.lastObservedAppleMusicState = state
+                }
+                completion(state)
+            }
+        }
     }
 
     private func runMusicAppleScript(_ source: String) {
@@ -1014,6 +1211,11 @@ class TBPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         guard player === offlineLofiPlayer else { return }
         DispatchQueue.main.async {
+            guard self.isBackgroundAudioActive,
+                  self.audioMode == .lofiRadio,
+                  self.lofiSource == .offline else {
+                return
+            }
             self.nextLofiTrack()
         }
     }

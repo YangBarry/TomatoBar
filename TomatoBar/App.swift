@@ -72,6 +72,9 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSEvent.removeMonitor(monitor)
             editShortcutMonitor = nil
         }
+        if timer.player.isBackgroundAudioActive {
+            timer.player.stopBackgroundAudio(synchronous: true)
+        }
         plannerStore.flushPendingSave()
         logger.flush()
     }

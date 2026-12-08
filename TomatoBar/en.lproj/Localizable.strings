@@ -36,3 +36,10 @@
 "TBTimer.onRestStart.skip.title" = "Skip";
 "TBTimer.onRestFinish.title" = "Break is over";
 "TBTimer.onRestFinish.body" = "Keep up the good work!";
+"TBTimer.musicWithoutFocus.pause.title" = "Pause Music";
+"TBTimer.musicWithoutFocus.idle.title" = "Music Playing · Focus Not Started";
+"TBTimer.musicWithoutFocus.idle.body" = "Apple Music is playing with no focus session running. Click Start Focus or Pause Music.";
+"TBTimer.musicWithoutFocus.rest.title" = "Music Playing · On Break";
+"TBTimer.musicWithoutFocus.rest.body" = "Apple Music is playing during your break. Click Start Focus or Pause Music.";
+"TBTimer.musicWithoutFocus.followup.title" = "Still Listening Without Focus";
+"TBTimer.musicWithoutFocus.followup.body" = "Apple Music has been playing for 5 minutes with no focus timer running.";

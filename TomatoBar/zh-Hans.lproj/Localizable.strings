@@ -36,3 +36,10 @@
 "TBTimer.onRestStart.skip.title" = "跳过";
 "TBTimer.onRestFinish.title" = "休息结束";
 "TBTimer.onRestFinish.body" = "继续努力!";
+"TBTimer.musicWithoutFocus.pause.title" = "暂停音乐";
+"TBTimer.musicWithoutFocus.idle.title" = "音乐正在播放 · 尚未开始专注";
+"TBTimer.musicWithoutFocus.idle.body" = "检测到 Apple Music 正在播放，但专注计时未开启。可点击「开始专注」或「暂停音乐」。";
+"TBTimer.musicWithoutFocus.rest.title" = "音乐正在播放 · 休息中";
+"TBTimer.musicWithoutFocus.rest.body" = "休息期间 Apple Music 正在播放，可点击「开始专注」或「暂停音乐」。";
+"TBTimer.musicWithoutFocus.followup.title" = "仍在听歌 · 尚未开始专注";
+"TBTimer.musicWithoutFocus.followup.body" = "Apple Music 已连续播放 5 分钟，但番茄钟尚未开启专注。";
