@@ -274,11 +274,6 @@ class TBTimer: ObservableObject {
                     if !isOvertime {
                         isOvertime = true
                         player.playDing()
-                        notificationCenter.send(
-                            title: String(format: NSLocalizedString("TBTimer.onOvertimeStart.title", value: "%d min Focus Target Reached", comment: "Overtime started title"), workIntervalLength),
-                            body: NSLocalizedString("TBTimer.onOvertimeStart.body", value: "Continuing in overtime count-up. Click 'Start Break' whenever you are ready.", comment: "Overtime started body"),
-                            category: .overtimeStarted
-                        )
                     }
                     // Continue counting up in overtime until user manually clicks Start Break or Stop
                 } else {
@@ -300,14 +295,6 @@ class TBTimer: ObservableObject {
 
     private func onNotificationAction(action: TBNotification.Action) {
         switch action {
-        case .skipRest:
-            if stateMachine.state == .rest {
-                skipRest()
-            }
-        case .startRest:
-            if stateMachine.state == .work {
-                startRest()
-            }
         case .startFocus:
             if stateMachine.state == .idle {
                 startStop()
@@ -467,17 +454,6 @@ class TBTimer: ObservableObject {
                 taskTitle: activeTask?.title,
                 taskLabel: activeTask?.label
             )
-            if reason == "aborted_screen_lock" && actualSeconds >= 5 {
-                let elapsedDisplay = logger.formattedDuration(seconds: actualSeconds)
-                notificationCenter.send(
-                    title: NSLocalizedString("TBTimer.onWorkAborted.title", value: "Focus Aborted · Time Voided", comment: "Work aborted title"),
-                    body: String(
-                        format: NSLocalizedString("TBTimer.onWorkAborted.body", value: "Screen locked before target. %@ of focus was voided and logged as an interruption.", comment: "Work aborted body"),
-                        elapsedDisplay
-                    ),
-                    category: .workAborted
-                )
-            }
         }
         plannerStore.clearActiveTaskIfDone()
         isOvertime = false
@@ -488,20 +464,13 @@ class TBTimer: ObservableObject {
     private func onRestStart(context _: TBStateMachine.Context) {
         currentState = .rest
         isOvertime = false
-        var body = NSLocalizedString("TBTimer.onRestStart.short.body", value: "It's time for a short break!", comment: "Short break body")
         var length = shortRestIntervalLength
         var imgName = NSImage.Name.shortRest
         if consecutiveWorkIntervals >= workIntervalsInSet {
-            body = NSLocalizedString("TBTimer.onRestStart.long.body", value: "It's time for a long break!", comment: "Long break body")
             length = longRestIntervalLength
             imgName = .longRest
             consecutiveWorkIntervals = 0
         }
-        notificationCenter.send(
-            title: NSLocalizedString("TBTimer.onRestStart.title", value: "Break Time", comment: "Time's up title"),
-            body: body,
-            category: .restStarted
-        )
         TBStatusItem.shared?.setIcon(name: imgName)
         sessionStartTime = Date()
         currentPlannedSeconds = length * 60
@@ -514,11 +483,6 @@ class TBTimer: ObservableObject {
             return
         }
         player.playDing()
-        notificationCenter.send(
-            title: NSLocalizedString("TBTimer.onRestFinish.title", value: "Break is over", comment: "Break is over title"),
-            body: NSLocalizedString("TBTimer.onRestFinish.body", value: "Keep up the good work!", comment: "Break is over body"),
-            category: .restFinished
-        )
     }
 
     private func onRestEnd(context ctx: TBStateMachine.Context) {

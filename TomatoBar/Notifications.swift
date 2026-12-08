@@ -3,11 +3,11 @@ import UserNotifications
 
 enum TBNotification {
     enum Category: String {
-        case restStarted, restFinished, overtimeStarted, workAborted, musicWithoutFocus
+        case musicWithoutFocus
     }
 
     enum Action: String {
-        case skipRest, startRest, startFocus, pauseMusic
+        case startFocus, pauseMusic
     }
 
     static let musicWithoutFocusIdentifier = "tomatobar.musicWithoutFocus"
@@ -39,16 +39,6 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
 
         notificationCenter.delegate = self
 
-        let actionSkipRest = UNNotificationAction(
-            identifier: TBNotification.Action.skipRest.rawValue,
-            title: NSLocalizedString("TBTimer.onRestStart.skip.title", value: "Skip", comment: "Skip"),
-            options: []
-        )
-        let actionStartRest = UNNotificationAction(
-            identifier: TBNotification.Action.startRest.rawValue,
-            title: NSLocalizedString("TBPopoverView.startRest.label", value: "Start Break", comment: "Start Break"),
-            options: []
-        )
         let actionStartFocus = UNNotificationAction(
             identifier: TBNotification.Action.startFocus.rawValue,
             title: NSLocalizedString("TBPopoverView.start.label", value: "Start Focus", comment: "Start Focus"),
@@ -60,26 +50,6 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
             options: []
         )
 
-        let restStartedCategory = UNNotificationCategory(
-            identifier: TBNotification.Category.restStarted.rawValue,
-            actions: [actionSkipRest],
-            intentIdentifiers: []
-        )
-        let restFinishedCategory = UNNotificationCategory(
-            identifier: TBNotification.Category.restFinished.rawValue,
-            actions: [],
-            intentIdentifiers: []
-        )
-        let overtimeStartedCategory = UNNotificationCategory(
-            identifier: TBNotification.Category.overtimeStarted.rawValue,
-            actions: [actionStartRest],
-            intentIdentifiers: []
-        )
-        let workAbortedCategory = UNNotificationCategory(
-            identifier: TBNotification.Category.workAborted.rawValue,
-            actions: [],
-            intentIdentifiers: []
-        )
         let musicWithoutFocusCategory = UNNotificationCategory(
             identifier: TBNotification.Category.musicWithoutFocus.rawValue,
             actions: [actionStartFocus, actionPauseMusic],
@@ -87,10 +57,6 @@ class TBNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
         )
 
         notificationCenter.setNotificationCategories([
-            restStartedCategory,
-            restFinishedCategory,
-            overtimeStartedCategory,
-            workAbortedCategory,
             musicWithoutFocusCategory
         ])
     }

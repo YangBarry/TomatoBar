@@ -26,16 +26,6 @@
 "TBPopoverView.stats.label" = "统计";
 "TBPopoverView.about.label" = "关于";
 "TBPopoverView.quit.label" = "退出";
-"TBTimer.onOvertimeStart.title" = "已完成 %d 分钟专注目标";
-"TBTimer.onOvertimeStart.body" = "已自动继续正向计时，随时点击「开始休息」进入休息。";
-"TBTimer.onWorkAborted.title" = "专注中断 · 时间已作废";
-"TBTimer.onWorkAborted.body" = "检测到锁屏离开，本次已进行的 %@ 专注已作废并记入中断记录。";
-"TBTimer.onRestStart.title" = "开始休息";
-"TBTimer.onRestStart.short.body" = "小憩时间到!";
-"TBTimer.onRestStart.long.body" = "长休息时间到!";
-"TBTimer.onRestStart.skip.title" = "跳过";
-"TBTimer.onRestFinish.title" = "休息结束";
-"TBTimer.onRestFinish.body" = "继续努力!";
 "TBTimer.musicWithoutFocus.pause.title" = "暂停音乐";
 "TBTimer.musicWithoutFocus.idle.title" = "音乐正在播放 · 尚未开始专注";
 "TBTimer.musicWithoutFocus.idle.body" = "检测到 Apple Music 正在播放，但专注计时未开启。可点击「开始专注」或「暂停音乐」。";

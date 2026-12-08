@@ -26,16 +26,6 @@
 "TBPopoverView.stats.label" = "Stats";
 "TBPopoverView.about.label" = "About";
 "TBPopoverView.quit.label" = "Quit";
-"TBTimer.onOvertimeStart.title" = "%d min Focus Target Reached";
-"TBTimer.onOvertimeStart.body" = "Continuing in overtime count-up. Click 'Start Break' whenever you are ready.";
-"TBTimer.onWorkAborted.title" = "Focus Aborted · Time Voided";
-"TBTimer.onWorkAborted.body" = "Screen locked before target. %@ of focus was voided and logged as an interruption.";
-"TBTimer.onRestStart.title" = "Break Time";
-"TBTimer.onRestStart.short.body" = "It's time for a short break!";
-"TBTimer.onRestStart.long.body" = "It's time for a long break!";
-"TBTimer.onRestStart.skip.title" = "Skip";
-"TBTimer.onRestFinish.title" = "Break is over";
-"TBTimer.onRestFinish.body" = "Keep up the good work!";
 "TBTimer.musicWithoutFocus.pause.title" = "Pause Music";
 "TBTimer.musicWithoutFocus.idle.title" = "Music Playing · Focus Not Started";
 "TBTimer.musicWithoutFocus.idle.body" = "Apple Music is playing with no focus session running. Click Start Focus or Pause Music.";
