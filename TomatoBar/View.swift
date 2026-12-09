@@ -964,6 +964,13 @@ private struct StatsView: View {
                         log.revealDataFolderInFinder()
                     }
                     .controlSize(.small)
+
+                    Spacer(minLength: 2)
+
+                    Button("Analytics") {
+                        TBStatusItem.shared?.showPlannerWindow(mode: .analytics)
+                    }
+                    .controlSize(.small)
                 }
             }
         }

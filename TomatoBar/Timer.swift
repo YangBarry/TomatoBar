@@ -148,7 +148,9 @@ class TBTimer: ObservableObject {
         case "stop":
             stopToIdle()
         case "planner":
-            TBStatusItem.shared?.showPlannerWindow()
+            TBStatusItem.shared?.showPlannerWindow(mode: .planner)
+        case "analytics":
+            TBStatusItem.shared?.showPlannerWindow(mode: .analytics)
         case "lexi":
             TBStatusItem.shared?.showLexiPopover()
         default:

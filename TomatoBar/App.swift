@@ -47,6 +47,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
     public let timer = TBTimer()
     public let popoverNav = TBPopoverNavigation()
     public let lexiStore = TBLexiStore()
+    public let plannerWindowState = TBPlannerWindowState()
     static var shared: TBStatusItem!
 
     var isAnyUIVisible: Bool {
@@ -309,7 +310,13 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func showPlannerWindow() {
+    func showPlannerWindow(mode: TBPlannerWindowMode? = nil) {
+        let isFreshWindow = (plannerWindow == nil)
+        if let mode = mode {
+            plannerWindowState.mode = mode
+        } else if isFreshWindow {
+            plannerWindowState.mode = .planner
+        }
         plannerStore.refreshTodayDate()
         plannerStore.syncFromDiskIfNeeded()
         logger.recomputeStatsIfDayChanged()
@@ -317,7 +324,11 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate {
         timer.syncDisplayState()
         closePopover(nil)
         if plannerWindow == nil {
-            let rootView = TBPlannerWindowView(timer: timer, planner: plannerStore)
+            let rootView = TBPlannerWindowView(
+                timer: timer,
+                planner: plannerStore,
+                windowState: plannerWindowState
+            )
             let hosting = NSHostingController(rootView: rootView)
             let window = NSWindow(contentViewController: hosting)
             window.title = "TomatoBar"

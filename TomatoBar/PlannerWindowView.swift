@@ -409,7 +409,9 @@ struct TBTaskReorderDropDelegate: DropDelegate {
 struct TBPlannerWindowView: View {
     let timer: TBTimer
     @ObservedObject var planner: TBPlannerStore
+    @ObservedObject var windowState: TBPlannerWindowState
     @ObservedObject var log = logger
+    @StateObject private var analyticsCache = TBAnalyticsCache()
 
     @State private var displayYear: Int
     @State private var displayMonth: Int
@@ -417,10 +419,25 @@ struct TBPlannerWindowView: View {
     @State private var lastTodayDate: String
     @State private var activeModal: TBPlannerModalMode? = nil
     @State private var inlineEdit: TBInlineEditTarget? = nil
+    @State private var analyticsRange: TBAnalyticsRange = .thirtyDays
 
-    init(timer: TBTimer, planner: TBPlannerStore) {
+    private let windowModeOptions: [TBPillSegmentOption<TBPlannerWindowMode>] = [
+        TBPillSegmentOption(value: .planner, label: "Planner"),
+        TBPillSegmentOption(value: .analytics, label: "Analytics")
+    ]
+
+    private let analyticsRangeOptions: [TBPillSegmentOption<TBAnalyticsRange>] = TBAnalyticsRange.allCases.map {
+        TBPillSegmentOption(value: $0, label: $0.rawValue)
+    }
+
+    init(
+        timer: TBTimer,
+        planner: TBPlannerStore,
+        windowState: TBPlannerWindowState = TBPlannerWindowState()
+    ) {
         self.timer = timer
         self.planner = planner
+        self.windowState = windowState
         let today = planner.todayDateStr
         let ym = TBDateUtil.yearMonth(of: today)
         _displayYear = State(initialValue: ym.year)
@@ -429,75 +446,104 @@ struct TBPlannerWindowView: View {
         _lastTodayDate = State(initialValue: today)
     }
 
+    private var currentAnalyticsSnapshot: TBAnalyticsSnapshot {
+        analyticsCache.snapshot(
+            range: analyticsRange,
+            todayStr: planner.todayDateStr,
+            sessions: log.allSessions,
+            tasks: planner.tasks,
+            labelOrder: planner.labelOrder
+        )
+    }
+
     var body: some View {
+        let analyticsSnapshot: TBAnalyticsSnapshot? = (windowState.mode == .analytics)
+            ? currentAnalyticsSnapshot
+            : nil
+
         VStack(spacing: 0) {
-            toolbarView
+            toolbarView(analyticsSnapshot: analyticsSnapshot)
             Divider()
-            HStack(spacing: 0) {
-                PlannerLeftSidebarView(
-                    selectedDate: selectedDate,
-                    planner: planner,
-                    inlineEdit: $inlineEdit,
-                    onJumpToDate: { dateStr in
+            if let snapshot = analyticsSnapshot {
+                TBAnalyticsDashboardView(
+                    snapshot: snapshot,
+                    onJumpToDateInPlanner: { dateStr in
                         selectAndRevealDate(dateStr)
-                    },
-                    onOpenEditTask: { task in
-                        openModal(.editTask(task))
-                    }
-                )
-                .frame(width: 212)
-
-                Divider()
-
-                PlannerCalendarGridView(
-                    year: displayYear,
-                    month: displayMonth,
-                    selectedDate: selectedDate,
-                    isModalOpen: activeModal != nil,
-                    timer: timer,
-                    planner: planner,
-                    log: log,
-                    onSelectDate: { dateStr in
-                        selectAndRevealDate(dateStr)
-                    },
-                    onOpenCreateForDate: { cellDate in
-                        selectedDate = cellDate
-                        openModal(.create(defaultDate: cellDate))
-                    },
-                    onOpenEditTask: { task, cellDate in
-                        selectedDate = cellDate
-                        openModal(.editTask(task))
-                    },
-                    onOpenEditEvent: { event, cellDate in
-                        selectedDate = cellDate
-                        openModal(.editEvent(event))
-                    },
-                    onMovedToDate: { targetDate in
-                        selectedDate = targetDate
+                        windowState.mode = .planner
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    PlannerLeftSidebarView(
+                        selectedDate: selectedDate,
+                        planner: planner,
+                        inlineEdit: $inlineEdit,
+                        onJumpToDate: { dateStr in
+                            selectAndRevealDate(dateStr)
+                        },
+                        onOpenEditTask: { task in
+                            openModal(.editTask(task))
+                        }
+                    )
+                    .frame(width: 212)
 
-                Divider()
+                    Divider()
 
-                PlannerRightInspectorView(
-                    dateStr: selectedDate,
-                    timer: timer,
-                    planner: planner,
-                    log: log,
-                    inlineEdit: $inlineEdit,
-                    onOpenEditTask: { task in
-                        openModal(.editTask(task))
-                    },
-                    onOpenEditEvent: { event in
-                        openModal(.editEvent(event))
-                    }
-                )
-                .frame(width: 280)
+                    PlannerCalendarGridView(
+                        year: displayYear,
+                        month: displayMonth,
+                        selectedDate: selectedDate,
+                        isModalOpen: activeModal != nil,
+                        timer: timer,
+                        planner: planner,
+                        log: log,
+                        onSelectDate: { dateStr in
+                            selectAndRevealDate(dateStr)
+                        },
+                        onOpenCreateForDate: { cellDate in
+                            selectedDate = cellDate
+                            openModal(.create(defaultDate: cellDate))
+                        },
+                        onOpenEditTask: { task, cellDate in
+                            selectedDate = cellDate
+                            openModal(.editTask(task))
+                        },
+                        onOpenEditEvent: { event, cellDate in
+                            selectedDate = cellDate
+                            openModal(.editEvent(event))
+                        },
+                        onMovedToDate: { targetDate in
+                            selectedDate = targetDate
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    Divider()
+
+                    PlannerRightInspectorView(
+                        dateStr: selectedDate,
+                        timer: timer,
+                        planner: planner,
+                        log: log,
+                        inlineEdit: $inlineEdit,
+                        onOpenEditTask: { task in
+                            openModal(.editTask(task))
+                        },
+                        onOpenEditEvent: { event in
+                            openModal(.editEvent(event))
+                        }
+                    )
+                    .frame(width: 280)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(NSColor.windowBackgroundColor))
+        .background(modeShortcutTriggers)
+        .onChange(of: windowState.mode) { _ in
+            inlineEdit = nil
+        }
         .onChange(of: planner.todayDateStr) { newToday in
             if selectedDate == lastTodayDate {
                 selectAndRevealDate(newToday)
@@ -515,6 +561,23 @@ struct TBPlannerWindowView: View {
         }
     }
 
+    private var modeShortcutTriggers: some View {
+        HStack(spacing: 0) {
+            Button("") {
+                windowState.mode = .planner
+            }
+            .keyboardShortcut("1", modifiers: .command)
+
+            Button("") {
+                windowState.mode = .analytics
+            }
+            .keyboardShortcut("2", modifiers: .command)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+    }
+
     private func openModal(_ mode: TBPlannerModalMode) {
         inlineEdit = nil
         activeModal = mode
@@ -522,66 +585,95 @@ struct TBPlannerWindowView: View {
 
     // MARK: - Top Toolbar
 
-    private var toolbarView: some View {
+    private func toolbarView(analyticsSnapshot: TBAnalyticsSnapshot?) -> some View {
         ZStack {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 PlannerMiniTimerControlsView(
                     timer: timer,
                     ticker: timer.ticker,
                     planner: planner
                 )
                 Spacer(minLength: 8)
-                Button {
-                    openModal(.create(defaultDate: selectedDate))
-                } label: {
-                    Text("+ New")
-                        .font(.system(size: 12, weight: .medium))
+                if windowState.mode == .planner {
+                    Button {
+                        openModal(.create(defaultDate: selectedDate))
+                    } label: {
+                        Text("+ New")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .keyboardShortcut("n", modifiers: .command)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
-                .keyboardShortcut("n", modifiers: .command)
+
+                TBSegmentedPillPicker(
+                    options: windowModeOptions,
+                    selection: $windowState.mode,
+                    fontSize: 11.5,
+                    horizontalPadding: 10,
+                    height: 25
+                )
             }
 
-            // Truly centered month navigation
-            HStack(spacing: 6) {
-                Button {
-                    let prev = TBDateUtil.shiftMonth(year: displayYear, month: displayMonth, delta: -1)
-                    displayYear = prev.year
-                    displayMonth = prev.month
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("[", modifiers: .command)
+            if let snapshot = analyticsSnapshot {
+                // Truly centered time window switcher in Analytics mode
+                HStack(spacing: 8) {
+                    TBSegmentedPillPicker(
+                        options: analyticsRangeOptions,
+                        selection: $analyticsRange,
+                        fontSize: 11.5,
+                        horizontalPadding: 9,
+                        height: 25
+                    )
 
-                Text(TBDateUtil.monthTitle(year: displayYear, month: displayMonth))
-                    .font(.system(size: 14, weight: .semibold))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .frame(width: 134, alignment: .center)
-
-                Button {
-                    let next = TBDateUtil.shiftMonth(year: displayYear, month: displayMonth, delta: 1)
-                    displayYear = next.year
-                    displayMonth = next.month
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .medium))
+                    Text(snapshot.rangeDisplay)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("]", modifiers: .command)
+            } else {
+                // Truly centered month navigation in Planner mode
+                HStack(spacing: 6) {
+                    Button {
+                        let prev = TBDateUtil.shiftMonth(year: displayYear, month: displayMonth, delta: -1)
+                        displayYear = prev.year
+                        displayMonth = prev.month
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut("[", modifiers: .command)
 
-                Button("Today") {
-                    selectAndRevealDate(planner.todayDateStr)
+                    Text(TBDateUtil.monthTitle(year: displayYear, month: displayMonth))
+                        .font(.system(size: 14, weight: .semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .frame(width: 134, alignment: .center)
+
+                    Button {
+                        let next = TBDateUtil.shiftMonth(year: displayYear, month: displayMonth, delta: 1)
+                        displayYear = next.year
+                        displayMonth = next.month
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut("]", modifiers: .command)
+
+                    Button("Today") {
+                        selectAndRevealDate(planner.todayDateStr)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut("t", modifiers: .command)
+                    .padding(.leading, 4)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("t", modifiers: .command)
-                .padding(.leading, 4)
             }
         }
         .padding(.horizontal, 14)
