@@ -580,8 +580,12 @@ private struct TBMiniMonthPickerView: View {
                                     .padding(3)
                             }
                         }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                 }
             }
         }
