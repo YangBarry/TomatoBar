@@ -838,22 +838,31 @@ private struct PlannerLeftSidebarView: View {
     let onJumpToDate: (String) -> Void
     let onOpenEditTask: (TBTask) -> Void
 
-    @State private var expandedLabels: Set<String> = [] // Default all collapsed
+    @State private var topQuickAddOpen: Bool = false
+    @State private var topQuickAddLabel: String = TBTask.defaultLabel
+    @State private var topQuickAddClosedAt: TimeInterval = 0
     @State private var quickAddLabel: String? = nil
+    @State private var groupQuickAddClosedAt: TimeInterval = 0
     @State private var renamingLabel: String? = nil
-    @State private var addingNewLabel: Bool = false
-    @State private var newLabelText: String = ""
     @State private var isBacklogDropTargeted: Bool = false
-    @FocusState private var newLabelFocused: Bool
+
+    private var visibleLabels: [String] {
+        planner.labelOrder.filter { label in
+            !planner.backlogTasks(forLabel: label).isEmpty
+                || quickAddLabel == label
+                || renamingLabel == label
+        }
+    }
 
     var body: some View {
         let totalBacklogCount = planner.backlogTasks().count
+        let activeLabels = visibleLabels
         let upcoming = planner.upcomingItems(horizonDays: 60)
 
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 16) {
-                // 1. Pending (Grouped by Label)
-                VStack(alignment: .leading, spacing: 6) {
+                // 1. Pending (Always-expanded non-empty label groups, Flush + Minimal)
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         Text("Pending")
                             .font(.system(size: 12, weight: .semibold))
@@ -865,110 +874,121 @@ private struct PlannerLeftSidebarView: View {
                         }
                         Spacer()
                         Button {
-                            addingNewLabel.toggle()
-                            if addingNewLabel {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                                    newLabelFocused = true
-                                }
-                            } else {
-                                newLabelText = ""
-                            }
+                            toggleTopQuickAdd(activeLabels: activeLabels)
                         } label: {
-                            Image(systemName: addingNewLabel ? "xmark" : "tag")
-                                .font(.system(size: 10.5))
+                            Image(systemName: topQuickAddOpen ? "xmark" : "plus")
+                                .font(.system(size: 10.5, weight: .medium))
                                 .foregroundColor(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("New Label")
+                        .help("Add Pending Task")
                     }
+                    .padding(.horizontal, 4)
 
-                    if addingNewLabel {
-                        HStack(spacing: 5) {
-                            TextField("New label name", text: $newLabelText)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5))
-                                .focused($newLabelFocused)
-                                .onSubmit {
-                                    commitNewLabel()
-                                }
-                                .onExitCommand {
-                                    addingNewLabel = false
-                                    newLabelText = ""
-                                }
-                            Button("Add") {
-                                commitNewLabel()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(newLabelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        .background(
-                            TBClickOutsideAnchor {
-                                addingNewLabel = false
-                                newLabelText = ""
+                    if topQuickAddOpen {
+                        PendingTopQuickAddComposerView(
+                            planner: planner,
+                            selectedLabel: $topQuickAddLabel,
+                            onDismiss: {
+                                topQuickAddClosedAt = CACurrentMediaTime()
+                                topQuickAddOpen = false
                             }
                         )
-                        .padding(.bottom, 2)
+                        .padding(.horizontal, 2)
                     }
 
-                    VStack(spacing: 2) {
-                        ForEach(planner.labelOrder, id: \.self) { label in
-                            BacklogLabelGroupView(
-                                label: label,
-                                selectedDate: selectedDate,
-                                isExpanded: expandedLabels.contains(label),
-                                isQuickAdding: quickAddLabel == label,
-                                isRenaming: renamingLabel == label,
-                                planner: planner,
-                                inlineEdit: $inlineEdit,
-                                onToggleExpand: {
-                                    if expandedLabels.contains(label) {
-                                        expandedLabels.remove(label)
+                    if activeLabels.isEmpty && !topQuickAddOpen {
+                        Button {
+                            openTopQuickAdd(activeLabels: activeLabels)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Text("No pending tasks")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                Text("+ Add to any label")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.accentColor)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(
+                                        Color.primary.opacity(0.12),
+                                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                                    )
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 2)
+                    } else if !activeLabels.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(activeLabels, id: \.self) { label in
+                                BacklogLabelGroupView(
+                                    label: label,
+                                    selectedDate: selectedDate,
+                                    isQuickAdding: quickAddLabel == label,
+                                    isRenaming: renamingLabel == label,
+                                    planner: planner,
+                                    inlineEdit: $inlineEdit,
+                                    isBacklogUnscheduleTargeted: $isBacklogDropTargeted,
+                                    onToggleQuickAdd: {
+                                        if quickAddLabel == label {
+                                            groupQuickAddClosedAt = CACurrentMediaTime()
+                                            quickAddLabel = nil
+                                        } else if CACurrentMediaTime() - groupQuickAddClosedAt > 0.25 {
+                                            inlineEdit = nil
+                                            topQuickAddOpen = false
+                                            quickAddLabel = label
+                                        }
+                                    },
+                                    onStartQuickAdd: {
+                                        inlineEdit = nil
+                                        topQuickAddOpen = false
+                                        quickAddLabel = label
+                                    },
+                                    onFinishQuickAdd: {
+                                        if quickAddLabel == label {
+                                            groupQuickAddClosedAt = CACurrentMediaTime()
+                                            quickAddLabel = nil
+                                        }
+                                    },
+                                    onStartRename: {
+                                        inlineEdit = nil
+                                        renamingLabel = label
+                                    },
+                                    onFinishRename: { newName in
+                                        if let newName = newName,
+                                           planner.renameLabel(from: label, to: newName) {
+                                            if quickAddLabel == label {
+                                                quickAddLabel = newName
+                                            }
+                                            if topQuickAddLabel == label {
+                                                topQuickAddLabel = newName
+                                            }
+                                        }
+                                        if renamingLabel == label {
+                                            renamingLabel = nil
+                                        }
+                                    },
+                                    onDeleteLabel: {
                                         if quickAddLabel == label {
                                             quickAddLabel = nil
                                         }
-                                    } else {
-                                        expandedLabels.insert(label)
-                                    }
-                                },
-                                onStartQuickAdd: {
-                                    expandedLabels.insert(label)
-                                    quickAddLabel = label
-                                },
-                                onFinishQuickAdd: {
-                                    if quickAddLabel == label {
-                                        quickAddLabel = nil
-                                    }
-                                },
-                                onStartRename: {
-                                    renamingLabel = label
-                                },
-                                onFinishRename: { newName in
-                                    if let newName = newName,
-                                       planner.renameLabel(from: label, to: newName) {
-                                        if expandedLabels.remove(label) != nil {
-                                            expandedLabels.insert(newName)
+                                        if renamingLabel == label {
+                                            renamingLabel = nil
                                         }
-                                        if quickAddLabel == label {
-                                            quickAddLabel = newName
+                                        if topQuickAddLabel == label {
+                                            topQuickAddLabel = TBTask.defaultLabel
                                         }
-                                    }
-                                    if renamingLabel == label {
-                                        renamingLabel = nil
-                                    }
-                                },
-                                onDeleteLabel: {
-                                    expandedLabels.remove(label)
-                                    if quickAddLabel == label {
-                                        quickAddLabel = nil
-                                    }
-                                    if renamingLabel == label {
-                                        renamingLabel = nil
-                                    }
-                                    planner.deleteLabel(label)
-                                },
-                                onOpenEditTask: onOpenEditTask
-                            )
+                                        planner.deleteLabel(label)
+                                    },
+                                    onOpenEditTask: onOpenEditTask
+                                )
+                            }
                         }
                     }
                 }
@@ -1018,13 +1038,304 @@ private struct PlannerLeftSidebarView: View {
         .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
     }
 
-    private func commitNewLabel() {
-        if let added = planner.addCustomLabel(newLabelText) {
-            expandedLabels.insert(added)
-            quickAddLabel = added
-            newLabelText = ""
-            addingNewLabel = false
+    private func toggleTopQuickAdd(activeLabels: [String]) {
+        if topQuickAddOpen {
+            topQuickAddClosedAt = CACurrentMediaTime()
+            topQuickAddOpen = false
+        } else if CACurrentMediaTime() - topQuickAddClosedAt > 0.25 {
+            openTopQuickAdd(activeLabels: activeLabels)
         }
+    }
+
+    private func openTopQuickAdd(activeLabels: [String]) {
+        inlineEdit = nil
+        quickAddLabel = nil
+        if !planner.labelOrder.contains(topQuickAddLabel) || planner.backlogTasks(forLabel: topQuickAddLabel).isEmpty {
+            topQuickAddLabel = activeLabels.first ?? TBTask.defaultLabel
+        }
+        topQuickAddOpen = true
+    }
+}
+
+private struct PendingTopQuickAddComposerView: View {
+    @ObservedObject var planner: TBPlannerStore
+    @Binding var selectedLabel: String
+    let onDismiss: () -> Void
+
+    @State private var taskText: String = ""
+    @State private var isLabelListOpen: Bool = false
+    @State private var isAddingNewLabel: Bool = false
+    @State private var newLabelText: String = ""
+    @State private var finished: Bool = false
+    @FocusState private var taskFocused: Bool
+    @FocusState private var newLabelFocused: Bool
+
+    private var effectiveLabel: String {
+        planner.labelOrder.contains(selectedLabel) ? selectedLabel : TBTask.defaultLabel
+    }
+
+    var body: some View {
+        let currentLabel = effectiveLabel
+
+        VStack(alignment: .leading, spacing: 6) {
+            // Label Selector Pill
+            Button {
+                isLabelListOpen.toggle()
+                if isLabelListOpen {
+                    isAddingNewLabel = false
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(TBAnalyticsPalette.color(forLabel: currentLabel))
+                        .frame(width: 7, height: 7)
+                    Text(currentLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Image(systemName: isLabelListOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(NSColor.controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                        )
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Expandable Dropdown of ALL Labels (including empty hidden ones) + New Label
+            if isLabelListOpen {
+                VStack(alignment: .leading, spacing: 1) {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(planner.labelOrder, id: \.self) { lbl in
+                                let count = planner.backlogTasks(forLabel: lbl).count
+                                let isPicked = (lbl == currentLabel)
+                                HStack(spacing: 4) {
+                                    Button {
+                                        selectedLabel = lbl
+                                        isLabelListOpen = false
+                                        isAddingNewLabel = false
+                                        focusTaskInput()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(TBAnalyticsPalette.color(forLabel: lbl))
+                                                .frame(width: 6.5, height: 6.5)
+                                            Text(lbl)
+                                                .font(.system(size: 11.5, weight: isPicked ? .semibold : .regular))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Spacer(minLength: 4)
+                                            Text(count > 0 ? "\(count)" : "empty")
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(.secondary)
+                                                .monospacedDigit()
+                                        }
+                                        .padding(.vertical, 3.5)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if count == 0 && lbl != TBTask.defaultLabel {
+                                        Button {
+                                            planner.deleteLabel(lbl)
+                                            if selectedLabel == lbl {
+                                                selectedLabel = planner.labelOrder.first ?? TBTask.defaultLabel
+                                            }
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundColor(.secondary)
+                                                .frame(width: 16, height: 18)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Delete empty label")
+                                    }
+                                }
+                                .padding(.horizontal, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(isPicked ? Color.primary.opacity(0.07) : Color.clear)
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 148)
+
+                    Divider()
+                        .padding(.vertical, 2)
+
+                    Button {
+                        isLabelListOpen = false
+                        isAddingNewLabel = true
+                        newLabelText = ""
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                            newLabelFocused = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("New Label...")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3.5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.75))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.75)
+                        )
+                )
+            }
+
+            // Inline New Label Input
+            if isAddingNewLabel {
+                HStack(spacing: 5) {
+                    TextField("New label name...", text: $newLabelText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color(NSColor.controlBackgroundColor))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                                )
+                        )
+                        .focused($newLabelFocused)
+                        .onSubmit {
+                            confirmNewLabel()
+                        }
+                        .onExitCommand {
+                            isAddingNewLabel = false
+                            newLabelText = ""
+                            focusTaskInput()
+                        }
+
+                    Button("Use") {
+                        confirmNewLabel()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(newLabelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            // Task Title Input
+            TextField("Add pending task...", text: $taskText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.55))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                        )
+                )
+                .focused($taskFocused)
+                .onSubmit {
+                    let clean = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        if isAddingNewLabel {
+                            let pendingLbl = newLabelText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !pendingLbl.isEmpty, let added = planner.addCustomLabel(pendingLbl) {
+                                selectedLabel = added
+                            }
+                            newLabelText = ""
+                            isAddingNewLabel = false
+                        }
+                        planner.addTask(title: clean, scheduledDates: [], label: effectiveLabel)
+                        taskText = ""
+                        isLabelListOpen = false
+                        focusTaskInput()
+                    } else {
+                        dismissOnce(commitPending: false)
+                    }
+                }
+                .onExitCommand {
+                    dismissOnce(commitPending: false)
+                }
+        }
+        .padding(7)
+        .background(
+            ZStack {
+                TBClickOutsideAnchor {
+                    dismissOnce(commitPending: true)
+                }
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(NSColor.textBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor, lineWidth: 1)
+                    )
+            }
+        )
+        .onAppear {
+            focusTaskInput()
+        }
+    }
+
+    private func confirmNewLabel() {
+        let clean = newLabelText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if let added = planner.addCustomLabel(clean) {
+            selectedLabel = added
+        }
+        newLabelText = ""
+        isAddingNewLabel = false
+        focusTaskInput()
+    }
+
+    private func focusTaskInput() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            taskFocused = true
+        }
+    }
+
+    private func dismissOnce(commitPending: Bool) {
+        guard !finished else { return }
+        finished = true
+        if commitPending {
+            let pendingLbl = newLabelText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isAddingNewLabel && !pendingLbl.isEmpty, let added = planner.addCustomLabel(pendingLbl) {
+                selectedLabel = added
+            }
+            let cleanTask = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTask.isEmpty {
+                planner.addTask(title: cleanTask, scheduledDates: [], label: effectiveLabel)
+            }
+        }
+        taskText = ""
+        newLabelText = ""
+        onDismiss()
     }
 }
 
@@ -1065,12 +1376,12 @@ private struct UpcomingItemRowView: View {
 private struct BacklogLabelGroupView: View {
     let label: String
     let selectedDate: String
-    let isExpanded: Bool
     let isQuickAdding: Bool
     let isRenaming: Bool
     @ObservedObject var planner: TBPlannerStore
     @Binding var inlineEdit: TBInlineEditTarget?
-    let onToggleExpand: () -> Void
+    @Binding var isBacklogUnscheduleTargeted: Bool
+    let onToggleQuickAdd: () -> Void
     let onStartQuickAdd: () -> Void
     let onFinishQuickAdd: () -> Void
     let onStartRename: () -> Void
@@ -1079,78 +1390,65 @@ private struct BacklogLabelGroupView: View {
     let onOpenEditTask: (TBTask) -> Void
 
     @State private var headerHovering = false
+    @State private var plusHovering = false
     @State private var reorderPos: TBReorderPosition = .none
     @State private var isTaskDropTargeted = false
-    @State private var isBodyDropTargeted = false
 
     var body: some View {
         let groupTasks = planner.backlogTasks(forLabel: label)
 
-        let headerRow = HStack(spacing: 0) {
-            // Left toggle region spans full height & left padding so 100% of the highlighted area is clickable (keeps '+' isolated)
-            HStack(spacing: 5) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 10)
+        let headerRow = HStack(spacing: 6) {
+            Circle()
+                .fill(TBAnalyticsPalette.color(forLabel: label))
+                .frame(width: 7, height: 7)
 
-                if isRenaming {
-                    TBInlineRenameField(
-                        initialText: label,
-                        font: .system(size: 12, weight: .medium),
-                        onCommit: { newName in
-                            onFinishRename(newName)
-                        },
-                        onCancel: {
-                            onFinishRename(nil)
-                        }
-                    )
-                } else {
-                    Text(label)
-                        .font(.system(size: 12, weight: groupTasks.isEmpty ? .regular : .medium))
-                        .foregroundColor(groupTasks.isEmpty ? .secondary : .primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+            if isRenaming {
+                TBInlineRenameField(
+                    initialText: label,
+                    font: .system(size: 11.5, weight: .semibold),
+                    onCommit: { newName in
+                        onFinishRename(newName)
+                    },
+                    onCancel: {
+                        onFinishRename(nil)
+                    }
+                )
+            } else {
+                Text(label)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !groupTasks.isEmpty {
+                    Text("\(groupTasks.count)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary.opacity(0.75))
+                        .monospacedDigit()
                 }
 
                 Spacer(minLength: 4)
 
-                if !isRenaming && !groupTasks.isEmpty {
-                    Text("\(groupTasks.count)")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
-                }
-            }
-            .padding(.leading, 6)
-            .padding(.trailing, isRenaming ? 6 : 2)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if !isRenaming {
-                    onToggleExpand()
-                }
-            }
-
-            if !isRenaming {
                 Button {
-                    onStartQuickAdd()
+                    onToggleQuickAdd()
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(
-                            headerHovering
-                                ? .primary
-                                : .secondary.opacity(groupTasks.isEmpty ? 0.35 : 0.55)
-                        )
-                        .frame(width: 24, height: 28)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(plusHovering ? .primary : .secondary)
+                        .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 2)
+                .opacity((headerHovering || isQuickAdding) ? 1 : 0)
+                .onHover { plusHovering = $0 }
+                .help("Add task to \(label)")
             }
         }
+        .padding(.leading, 6)
+        .padding(.trailing, isRenaming ? 6 : 2)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+        .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 5)
                 .fill(
@@ -1173,9 +1471,18 @@ private struct BacklogLabelGroupView: View {
                 Rectangle().fill(Color.accentColor).frame(height: 2)
             }
         }
-        .onHover { headerHovering = $0 }
+        .onHover { over in
+            headerHovering = over
+            if !over {
+                plusHovering = false
+            }
+        }
         .contextMenu {
+            Button("Add Task") {
+                onStartQuickAdd()
+            }
             if label != TBTask.defaultLabel {
+                Divider()
                 Button("Rename Label") {
                     onStartRename()
                 }
@@ -1188,10 +1495,11 @@ private struct BacklogLabelGroupView: View {
             targetLabel: label,
             planner: planner,
             reorderPosition: $reorderPos,
-            isTaskTargeted: $isTaskDropTargeted
+            isTaskTargeted: $isTaskDropTargeted,
+            isBacklogUnscheduleTargeted: $isBacklogUnscheduleTargeted
         ))
 
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 1) {
             if isRenaming {
                 headerRow
             } else {
@@ -1201,55 +1509,34 @@ private struct BacklogLabelGroupView: View {
                     }
             }
 
-            // Expanded Body
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 0) {
-                    if isQuickAdding {
-                        BacklogLabelQuickAddField(
-                            label: label,
-                            planner: planner,
-                            onDismiss: onFinishQuickAdd
-                        )
-                        .padding(.vertical, 3)
-                    }
+            // Always-expanded Flush task list (zero left tree indent, no circle checkboxes)
+            VStack(alignment: .leading, spacing: 0) {
+                if isQuickAdding {
+                    BacklogLabelQuickAddField(
+                        label: label,
+                        planner: planner,
+                        onDismiss: onFinishQuickAdd
+                    )
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 3)
+                }
 
-                    if groupTasks.isEmpty && !isQuickAdding {
-                        Text("No pending tasks")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary.opacity(0.75))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(groupTasks) { task in
+                    BacklogTaskRowView(
+                        task: task,
+                        groupLabel: label,
+                        selectedDate: selectedDate,
+                        planner: planner,
+                        inlineEdit: $inlineEdit,
+                        isBacklogUnscheduleTargeted: $isBacklogUnscheduleTargeted,
+                        onOpenEdit: { onOpenEditTask(task) }
+                    )
+                    if task.id != groupTasks.last?.id {
+                        Divider()
+                            .opacity(0.35)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                    } else {
-                        ForEach(groupTasks) { task in
-                            BacklogTaskRowView(
-                                task: task,
-                                groupLabel: label,
-                                selectedDate: selectedDate,
-                                planner: planner,
-                                inlineEdit: $inlineEdit,
-                                onOpenEdit: { onOpenEditTask(task) }
-                            )
-                            if task.id != groupTasks.last?.id {
-                                Divider().opacity(0.35)
-                            }
-                        }
                     }
                 }
-                .padding(.leading, 12)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(isBodyDropTargeted ? Color.accentColor.opacity(0.10) : Color.clear)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(isBodyDropTargeted ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
-                        )
-                )
-                .onDrop(of: [.plainText], delegate: LabelGroupBodyDropDelegate(
-                    targetLabel: label,
-                    planner: planner,
-                    isTargeted: $isBodyDropTargeted
-                ))
             }
         }
     }
@@ -1266,7 +1553,7 @@ private struct BacklogLabelQuickAddField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("Add task...", text: $text)
+        TextField("Add to \(label)...", text: $text)
             .textFieldStyle(.plain)
             .font(.system(size: 12))
             .padding(.horizontal, 6)
@@ -1337,6 +1624,7 @@ private struct LabelGroupHeaderDropDelegate: DropDelegate {
     let planner: TBPlannerStore
     @Binding var reorderPosition: TBReorderPosition
     @Binding var isTaskTargeted: Bool
+    @Binding var isBacklogUnscheduleTargeted: Bool
 
     private func isCompatible() -> Bool {
         guard let payload = TBDragHelper.activePayload else { return false }
@@ -1356,8 +1644,7 @@ private struct LabelGroupHeaderDropDelegate: DropDelegate {
 
     func dropEntered(info: DropInfo) {
         guard isCompatible() else {
-            reorderPosition = .none
-            isTaskTargeted = false
+            clearFeedback()
             return
         }
         updateFeedback(info)
@@ -1365,8 +1652,7 @@ private struct LabelGroupHeaderDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         guard isCompatible() else {
-            reorderPosition = .none
-            isTaskTargeted = false
+            clearFeedback()
             return DropProposal(operation: .forbidden)
         }
         updateFeedback(info)
@@ -1374,14 +1660,12 @@ private struct LabelGroupHeaderDropDelegate: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
-        reorderPosition = .none
-        isTaskTargeted = false
+        clearFeedback()
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let insertAfter = info.location.y > 13
-        reorderPosition = .none
-        isTaskTargeted = false
+        let insertAfter = info.location.y > 12
+        clearFeedback()
         guard isCompatible() else { return false }
         let providers = info.itemProviders(for: [.plainText])
         return TBDragHelper.loadPayload(from: providers) { payload in
@@ -1392,71 +1676,36 @@ private struct LabelGroupHeaderDropDelegate: DropDelegate {
                 planner.setTaskLabel(taskId: payload.id, label: targetLabel)
             case "cal-task", "reorder-task":
                 if let src = payload.sourceDate {
-                    planner.unscheduleTaskOccurrence(taskId: payload.id, from: src, newLabel: targetLabel)
+                    planner.unscheduleTaskOccurrence(taskId: payload.id, from: src)
                 }
             default:
                 break
             }
         }
+    }
+
+    private func clearFeedback() {
+        reorderPosition = .none
+        isTaskTargeted = false
+        isBacklogUnscheduleTargeted = false
     }
 
     private func updateFeedback(_ info: DropInfo) {
-        if TBDragHelper.currentDragKind == "reorder-label" {
+        switch TBDragHelper.currentDragKind {
+        case "reorder-label":
             isTaskTargeted = false
-            reorderPosition = info.location.y > 13 ? .after : .before
-        } else {
+            isBacklogUnscheduleTargeted = false
+            reorderPosition = info.location.y > 12 ? .after : .before
+        case "backlog-task":
             reorderPosition = .none
+            isBacklogUnscheduleTargeted = false
             isTaskTargeted = true
-        }
-    }
-}
-
-private struct LabelGroupBodyDropDelegate: DropDelegate {
-    let targetLabel: String
-    let planner: TBPlannerStore
-    @Binding var isTargeted: Bool
-
-    private func isCompatible() -> Bool {
-        guard let kind = TBDragHelper.currentDragKind else { return false }
-        return kind == "backlog-task" || kind == "cal-task" || kind == "reorder-task"
-    }
-
-    func validateDrop(info: DropInfo) -> Bool {
-        isCompatible()
-    }
-
-    func dropEntered(info: DropInfo) {
-        isTargeted = isCompatible()
-    }
-
-    func dropExited(info: DropInfo) {
-        isTargeted = false
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard isCompatible() else {
-            isTargeted = false
-            return DropProposal(operation: .forbidden)
-        }
-        isTargeted = true
-        return DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        isTargeted = false
-        guard isCompatible() else { return false }
-        let providers = info.itemProviders(for: [.plainText])
-        return TBDragHelper.loadPayload(from: providers) { payload in
-            switch payload.kind {
-            case "backlog-task":
-                planner.setTaskLabel(taskId: payload.id, label: targetLabel)
-            case "cal-task", "reorder-task":
-                if let src = payload.sourceDate {
-                    planner.unscheduleTaskOccurrence(taskId: payload.id, from: src, newLabel: targetLabel)
-                }
-            default:
-                break
-            }
+        case "cal-task", "reorder-task":
+            reorderPosition = .none
+            isTaskTargeted = false
+            isBacklogUnscheduleTargeted = true
+        default:
+            clearFeedback()
         }
     }
 }
@@ -1467,11 +1716,11 @@ private struct BacklogTaskRowView: View {
     let selectedDate: String
     @ObservedObject var planner: TBPlannerStore
     @Binding var inlineEdit: TBInlineEditTarget?
+    @Binding var isBacklogUnscheduleTargeted: Bool
     let onOpenEdit: () -> Void
 
     @State private var isHovering = false
     @State private var dropPos: TBReorderPosition = .none
-    @State private var isUnscheduleTargeted = false
     @State private var rowHeight: CGFloat = 32
     @State private var lastRowTapTime: TimeInterval = 0
 
@@ -1481,6 +1730,10 @@ private struct BacklogTaskRowView: View {
 
     private var isEditing: Bool {
         inlineEdit == editTarget
+    }
+
+    private var isActive: Bool {
+        planner.activeTaskId == task.id && !task.isDone
     }
 
     private func handleRowAreaTap() {
@@ -1514,16 +1767,24 @@ private struct BacklogTaskRowView: View {
                     onQuickDoubleClick: onOpenEdit
                 )
             } else {
-                Text(task.title)
-                    .font(.system(size: 12))
-                    .foregroundColor(.primary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        lastRowTapTime = 0
-                        inlineEdit = target
+                HStack(alignment: .top, spacing: 4) {
+                    Text(task.title)
+                        .font(.system(size: 12))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            lastRowTapTime = 0
+                            inlineEdit = target
+                        }
+                    if isActive {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 6, height: 6)
+                            .padding(.top, 5)
                     }
+                }
             }
             if !isEditing, let dl = task.deadline {
                 Text("Due \(TBDateUtil.shortDisplay(dl))")
@@ -1534,7 +1795,7 @@ private struct BacklogTaskRowView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 6)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5.5)
         .contentShape(Rectangle())
         .onTapGesture {
             handleRowAreaTap()
@@ -1542,52 +1803,32 @@ private struct BacklogTaskRowView: View {
         .background(
             GeometryReader { geo in
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(
-                        isUnscheduleTargeted
-                            ? Color.accentColor.opacity(0.14)
-                            : (isHovering ? Color.primary.opacity(0.05) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(isUnscheduleTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                    )
+                    .fill(isHovering ? Color.primary.opacity(0.05) : Color.clear)
                     .onAppear { rowHeight = max(24, geo.size.height) }
                     .onChange(of: geo.size.height) { h in rowHeight = max(24, h) }
             }
         )
         .overlay(alignment: .topTrailing) {
             if !isEditing && isHovering {
-                HStack(spacing: 3) {
-                    Button("Today") {
-                        planner.scheduleTaskToDate(taskId: task.id, dateStr: planner.todayDateStr)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
-
-                    Button("···") {
-                        onOpenEdit()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 2)
+                Button("···") {
+                    onOpenEdit()
                 }
-                .padding(.horizontal, 3)
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 4)
                 .padding(.vertical, 2)
                 .background(
-                    RoundedRectangle(cornerRadius: 5)
+                    RoundedRectangle(cornerRadius: 4)
                         .fill(Color(NSColor.controlBackgroundColor))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
                         )
                 )
                 .padding(.top, 3)
                 .padding(.trailing, 3)
+                .help("Edit Task")
             }
         }
         .overlay(alignment: .top) {
@@ -1615,6 +1856,15 @@ private struct BacklogTaskRowView: View {
             Button("Focus") {
                 planner.setActiveTask(id: task.id)
             }
+            Menu("Label") {
+                ForEach(planner.labelOrder, id: \.self) { lbl in
+                    Button {
+                        planner.setTaskLabel(taskId: task.id, label: lbl)
+                    } label: {
+                        Text(lbl == task.label ? "✓ \(lbl)" : lbl)
+                    }
+                }
+            }
             Button("Edit...") {
                 onOpenEdit()
             }
@@ -1637,7 +1887,7 @@ private struct BacklogTaskRowView: View {
             rowHeight: rowHeight,
             planner: planner,
             dropPosition: $dropPos,
-            isUnscheduleTargeted: $isUnscheduleTargeted
+            isBacklogUnscheduleTargeted: $isBacklogUnscheduleTargeted
         ))
 
         if isEditing {
@@ -1657,7 +1907,7 @@ private struct BacklogTaskRowDropDelegate: DropDelegate {
     let rowHeight: CGFloat
     let planner: TBPlannerStore
     @Binding var dropPosition: TBReorderPosition
-    @Binding var isUnscheduleTargeted: Bool
+    @Binding var isBacklogUnscheduleTargeted: Bool
 
     private func isCompatible() -> Bool {
         guard let payload = TBDragHelper.activePayload else { return false }
@@ -1678,7 +1928,7 @@ private struct BacklogTaskRowDropDelegate: DropDelegate {
     func dropEntered(info: DropInfo) {
         guard isCompatible() else {
             dropPosition = .none
-            isUnscheduleTargeted = false
+            isBacklogUnscheduleTargeted = false
             return
         }
         updatePosition(info)
@@ -1687,7 +1937,7 @@ private struct BacklogTaskRowDropDelegate: DropDelegate {
     func dropUpdated(info: DropInfo) -> DropProposal? {
         guard isCompatible() else {
             dropPosition = .none
-            isUnscheduleTargeted = false
+            isBacklogUnscheduleTargeted = false
             return DropProposal(operation: .forbidden)
         }
         updatePosition(info)
@@ -1696,13 +1946,13 @@ private struct BacklogTaskRowDropDelegate: DropDelegate {
 
     func dropExited(info: DropInfo) {
         dropPosition = .none
-        isUnscheduleTargeted = false
+        isBacklogUnscheduleTargeted = false
     }
 
     func performDrop(info: DropInfo) -> Bool {
         let insertAfter = info.location.y > (rowHeight * 0.5)
         dropPosition = .none
-        isUnscheduleTargeted = false
+        isBacklogUnscheduleTargeted = false
         guard isCompatible() else { return false }
         let providers = info.itemProviders(for: [.plainText])
         return TBDragHelper.loadPayload(from: providers) { payload in
@@ -1714,18 +1964,18 @@ private struct BacklogTaskRowDropDelegate: DropDelegate {
                     insertAfter: insertAfter
                 )
             } else if (payload.kind == "cal-task" || payload.kind == "reorder-task"), let src = payload.sourceDate {
-                planner.unscheduleTaskOccurrence(taskId: payload.id, from: src, newLabel: groupLabel)
+                planner.unscheduleTaskOccurrence(taskId: payload.id, from: src)
             }
         }
     }
 
     private func updatePosition(_ info: DropInfo) {
         if TBDragHelper.currentDragKind == "backlog-task" {
-            isUnscheduleTargeted = false
+            isBacklogUnscheduleTargeted = false
             dropPosition = info.location.y > (rowHeight * 0.5) ? .after : .before
         } else {
             dropPosition = .none
-            isUnscheduleTargeted = true
+            isBacklogUnscheduleTargeted = true
         }
     }
 }

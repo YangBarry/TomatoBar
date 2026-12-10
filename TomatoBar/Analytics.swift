@@ -293,6 +293,11 @@ enum TBAnalyticsPalette {
         return Int(hash % 8)
     }
 
+    static func color(forLabel label: String) -> Color {
+        let idx = abs(colorIndex(for: label)) % labelColors.count
+        return labelColors[idx]
+    }
+
     static func color(for row: TBAnalyticsAllocationRow) -> Color {
         if row.isFreeFocus {
             return Color.secondary.opacity(0.45)

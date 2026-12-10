@@ -20,7 +20,7 @@ A native macOS menu bar Pomodoro timer, monthly task planner, offline Chinese–
 ### 3. Monthly Planner & Analytics Window
 A native macOS window (`min 980×600`) featuring an anchored top-right **`Planner` (`⌘1`) | `Analytics` (`⌘2`)** switcher alongside live mini timer controls:
 - **Left Sidebar (`Pending` & `Upcoming`)**:
-  - Unscheduled tasks grouped under collapsible, drag-reorderable custom labels with per-label `+` quick add and label management.
+  - Unscheduled tasks grouped under always-expanded, drag-reorderable custom labels (empty labels automatically hidden), featuring top and per-label `+` quick add, label-preserving unschedule drops from the calendar, and label management.
   - 60-day **Upcoming** list of deadlines and multi-day events; click any item to jump to that date.
 - **Center Monthly Calendar**:
   - Minimalist, border-only chips on clean day cells: amber for active TODOs, red for `Due` deadlines, green for completed items, and blue (without a checkbox) for events.
